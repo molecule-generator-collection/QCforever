@@ -76,16 +76,26 @@ Example codes for QCforever (gaussian_main.py, gamess_main.py, and orca_main.py)
 
 For Gaussian
 ```bash
-python gaussian_main.py input_file
+python gaussian_main.py molecule.sdf "opt energy homolumo dipole" --nproc 4 --memory 4GB
 ```
 For GAMESS
 ```bash
-python gamess_main.py input_file
+python gamess_main.py molecule.sdf "opt energy homolumo dipole" --nproc 4 --memory 4GB
 ```
 For ORCA
 ```bash
 python orca_main.py molecule.sdf "opt energy homolumo dipole" --nproc 4 --memory 4GB
 ```
+
+All three scripts accept an input file, an optional quoted calculation-options
+string (default: `opt energy homolumo dipole`), and `--functional`, `--basis`,
+`--nproc`, `--memory`, and `--solvent`. Results are printed and saved as `.pkl`.
+The exit status is zero for a normal result and one for a failed calculation.
+Defaults are B3LYP, one core, automatic memory estimation, and no solvent.
+The default basis is STO-3G for Gaussian, 3-21G for GAMESS, and def2-SVP for ORCA.
+Gaussian removes checkpoint files by default; use `--restart` to retain them.
+GAMESS accepts `--gamess-version` to select the `rungms` version suffix
+(default: `00`; use `01` for the Kyoto ICR installation).
 
 ### ORCA
 
