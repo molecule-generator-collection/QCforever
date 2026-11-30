@@ -230,9 +230,8 @@ Existing results are inspected and verified stages are reused as described in
 Inputs, logs, XYZ geometries, `.hess` frequency data, property text and citations
 are retained. `restart=True` (default) also retains `.gbw` orbitals;
 `restart=False` retains geometry instead. This flag controls retention, not
-optimizer resumption. The separate reuse cache retains restart data needed to
-reconstruct completed stages while the cache is retained. `pklsave=True` is the
-default and preserves the result pickle. Errors and timeouts return `log="error"` or
+optimizer resumption. `pklsave=True` is the default and stores the result and
+its reuse record in the result pickle. Errors and timeouts return `log="error"` or
 `log="timeout"`, partial results, and the failed/active job's diagnostic log.
 Independent molecules should run in separate Python processes.
 
@@ -339,8 +338,8 @@ must be updated. No separate model installation is needed.
   calculation directory is cleaned automatically. Gaussian keeps `.chk` and
   `.fchk` restart files together with `.com`/`.gjf` input and `.log`/`.out` output
   files. With `restart=False`, Gaussian keeps available `.xyz` output and removes
-  `.chk` and `.fchk` files from the job directory. Interrupted KTLC runs can
-  retain verified checkpoints in the recovery cache. GAMESS first moves matching `.dat`
+  `.chk` and `.fchk` files from the job directory. Interrupted runs retain
+  verified checkpoints in the recovery cache. GAMESS first moves matching `.dat`
   restart files from SCR/USERSCR into the calculation directory and keeps them together with `.inp` input and
   `.log`/`.out` output files.
   All three backends save results to `.pkl` by default. Set `pklsave=False` to
@@ -469,14 +468,18 @@ Gaussian numerical results are not substituted for GAMESS/ORCA results by reuse.
 
 ### Calculation reuse (Gaussian, GAMESS and ORCA)
 
-All three backends enable `job.reuse = True` by default. When the calculation
-directory already exists, QCforever preserves its previous contents under
-`.qcforever/history/` and plans the requested workflow again. At each stage it
-compares the generated input and any external restart dependencies with recorded
-calculations. Only a completed, converged calculation with verified required
-outputs is reused. Failed or interrupted stages are rerun; their completed
-predecessors can still be reused. Incomplete optimizer checkpoints are not
-automatically resumed within a stage.
+All three backends enable `job.reuse = True` by default. After normal completion,
+QCforever atomically saves the results and reuse records in `.pkl` and removes
+the `.qcforever/` working directory. A matching complete request can read its
+properties directly from `.pkl`. When adding a property, QCforever uses the
+pickle's stage records and verifies the corresponding logs and restart files.
+With `pklsave=False`, the working directory is still removed after success and
+there is no new result pickle for subsequent reuse.
+
+After a failure, timeout or interruption, QCforever keeps `.qcforever/` and
+the last successful pickle. It checks the working directory first on the next
+attempt, reuses verified completed stages, and reruns incomplete stages.
+An optimization interrupted within a stage starts that stage again.
 
 The comparison retains the geometry and atom order, charge, multiplicity,
 functional and its parameters, basis/ECP, solvent, excited-state settings,
@@ -512,18 +515,17 @@ identifies its cache entry and is a SHA-256 hash of its normalized inputs and
 dependencies. The report is also
 saved to `.qcforever/reuse-report.json`; `.qcforever/index.json` records the input
 and output provenance. `.qcforever/cache/` holds copies of completed stage logs,
-wavefunctions and other restart files. With Gaussian `restart=False`, cleanup removes checkpoints from
-the cache and history, so stages requiring those checkpoints are recomputed on
-the next run. Logs, records and histories still consume additional disk space.
+wavefunctions and other restart files while a run is in progress or awaiting
+retry. After normal completion the reported actions and verified stage records
+are in the result pickle, and the calculation logs and requested output files
+remain in the calculation directory.
 
-For runs that use the general calculation cache, set `QCFOREVER_CLEANUP_CACHE=1` in the batch
-script or set `job.cleanup_cache = True` before running. After the workflow
-reports normal completion with no failed stages and saves its results, QCforever
-removes `.qcforever/cache/` and clears its index. It keeps the calculation outputs,
-history and reuse report. Failed or interrupted runs retain their cache for
-retry. By default, the cache is retained for later reuse. Use
-`job.cleanup_cache = False` to retain it even if the environment setting is
-enabled, for example when preparing a Hessian for a later `ReadFC` job.
+With Gaussian `restart=False`, a subsequent `opt freq` on the same input with
+matching settings can reuse a verified ground-state optimization. QCforever
+rebuilds the SCF checkpoint at the optimized geometry and checks its energy
+before computing frequencies. Older verified optimization records can recover
+coordinates from their recorded log when full-precision coordinates were not
+saved. Other stages requiring deleted checkpoints are recomputed.
 
 Results produced before this feature lack this execution record. An old ORCA or
 GAMESS result is imported only if its complete executed input can be recovered
@@ -550,14 +552,7 @@ log alone are insufficient to establish that a Koopmans search selected it.
 If an older ORCA result lacks the vertical ion spin multiplicity, QCforever
 can verify a converged selection with one fresh evaluation at the saved μ.
 
-After a successful KTLC workflow, the result pickle holds the tuning and
-conformer selections, physical results and references to verified stage logs
-and restart files. QCforever writes the pickle atomically and removes the
-entire `.qcforever/` working directory. The stage references do not duplicate
-wavefunction files. With `pklsave=False`, the working directory is still
-removed on success and no new result pickle is available for later reuse.
-After an error or timeout, QCforever keeps recovery data in `.qcforever/`
-and preserves the last successful result pickle.
+The KTLC result pickle also records the tuning and conformer selections.
 
 For example, change `"opt energy"` to `"opt energy uv"` on the same input to add
 UV without retuning μ. An unchanged completed request can return the saved

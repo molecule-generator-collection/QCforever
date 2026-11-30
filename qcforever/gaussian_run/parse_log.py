@@ -97,6 +97,32 @@ class parse_log:
             raise ValueError("Incomplete final molecular orientation before the quadrupole output")
         return atoms, np.array(coordinates)
 
+    @classmethod
+    def optimized_geometry(cls, text):
+        """Recover a geometry from a verified single optimization log."""
+        state = re.search(r'^\s*Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)', text, re.M)
+        if state is None:
+            return None
+        try:
+            atomic_numbers, coordinates = cls._gaussian_geometry(text.splitlines())
+        except ValueError:
+            return None
+        if not all(1 <= atomic_number <= 118 for atomic_number in atomic_numbers):
+            return None
+        if not np.isfinite(coordinates).all():
+            return None
+        from rdkit import Chem
+        periodic_table = Chem.GetPeriodicTable()
+        return dict(atoms=[periodic_table.GetElementSymbol(value) for value in atomic_numbers],
+                    coordinates=coordinates.tolist(), charge=int(state[1]), multiplicity=int(state[2]))
+
+    @staticmethod
+    def final_scf_energy(text):
+        energies = re.findall(rf'^\s*SCF Done:[^\n=]*=\s*({_MOMENT_NUMBER})(?=\s|$)', text, re.M)
+        if not energies or not np.isfinite(energy := _moment_float(energies[-1])):
+            raise ValueError('Missing final Gaussian SCF energy')
+        return energy
+
     @staticmethod
     def _gaussian_masses(lines, natoms, fchk_path):
         # AtmWgt preserves explicit isotopes; do not infer masses from element names.

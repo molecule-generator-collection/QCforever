@@ -510,8 +510,8 @@ def test_existing_work_is_preserved(job, launcher):
     marker.write_text('keep')
     result = job.run_orca()
     assert result['log'] == 'normal'
-    history = list(Path('water/.qcforever/history').glob('*/important.txt'))
-    assert len(history) == 1 and history[0].read_text() == 'keep'
+    assert marker.read_text() == 'keep'
+    assert not Path('water/.qcforever').exists()
     assert len(launcher) == 1
 
 

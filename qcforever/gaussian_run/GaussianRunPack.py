@@ -73,7 +73,6 @@ class GaussianDFTRun:
         self.functional_parameter_optimization = None
         self.functional_parameter_prediction = None
         self.reuse = True
-        self.cleanup_cache = None
         self.stable_from = None
 
     def check_scf_need(self, option):
@@ -1106,12 +1105,12 @@ class GaussianDFTRun:
 
         return SpinMulti
 
-    def _reseed_ktlc_geometry(self, job, geometry, remaining):
+    def _rebuild_gaussian_checkpoint(self, job, geometry, remaining):
         """Rebuild the ground-state checkpoint without repeating optimization."""
         charge, mult = geometry['charge'], geometry['multiplicity']
         x, y, z = zip(*geometry['coordinates'])
         destination = Path(job + '.chk').resolve()
-        with TemporaryDirectory(prefix='ktlc-scf-', dir=calculation_cache.ktlc_scratch_root()) as scratch, chdir(scratch):
+        with TemporaryDirectory(prefix='gaussian-scf-', dir=calculation_cache.ktlc_scratch_root()) as scratch, chdir(scratch):
             self.make_input(job, charge, mult, run_type='', Newinput=True,
                             Mol_atom=geometry['atoms'], X=x, Y=y, Z=z,
                             solvent=self.solvent, precise_geometry=True)
@@ -1121,6 +1120,14 @@ class GaussianDFTRun:
             checkpoint = Path(job + '.chk')
             if status != 'normal' or not checkpoint.is_file():
                 return False
+            if 'energy' in geometry:
+                from qcforever.gaussian_run.parse_log import parse_log
+                try:
+                    energy = parse_log.final_scf_energy(Path(job + '.log').read_text(errors='replace'))
+                except (OSError, ValueError):
+                    return False
+                if abs(energy - geometry['energy']) > 1e-6:
+                    return False
             shutil.copyfile(checkpoint, destination)
         return True
 
@@ -1251,14 +1258,13 @@ class GaussianDFTRun:
                     preserve_pickle=self.pklsave,
                     preserve_conformers=self._conformer_summary is not None,
                     preserve_xyz=not self.restart,
-                    preserve_recovery=self.functional_parameter_optimization is not None
-                    and (result is None or result.get('log') != 'normal'),
+                    preserve_recovery=result is None or result.get('log') != 'normal',
                 )
             self._active_job_directory = None
 
     def _run_gaussian(self):
         infilename = self.in_file
-        preserve_ktlc_checkpoints = self.restart and self.functional.startswith('ktlc-')
+        preserve_checkpoints = self.restart
         stable_from = Path(self.stable_from).expanduser().resolve() if self.stable_from else None
         option_line = self.value    
         from qcforever.conformer_search.settings import calculation_tokens
@@ -1709,8 +1715,10 @@ class GaussianDFTRun:
                         TDstate_info = output_dic[0]["state_index"][0] 
                         #print(TDstate_info)
                         print ('The ground state fchk file was found!')
-                        GS_TotalCharge, GS_SpinMulti = gaussian_run.fchk2chk.Get_fchk(File_name.replace('.fchk',''))
-                        shutil.copy(File_name.replace('.fchk','.chk'), Jobchk) 
+                        ground_checkpoint = Path(File_name).with_suffix('.chk')
+                        if not ground_checkpoint.is_file():
+                            gaussian_run.fchk2chk.Get_fchk(ground_checkpoint.stem)
+                        shutil.copy(ground_checkpoint, Jobchk)
                         ReadFrom = 'chk'
                         # Initialization of molecular coordinate
                         atm, X, Y, Z = [], [], [], []
@@ -1719,8 +1727,10 @@ class GaussianDFTRun:
                         TDstate_info = output_dic[0]["state_index"][1] 
                         #print(TDstate_info)
                         print ('The ground state fchk file was found!')
-                        GS_TotalCharge, GS_SpinMulti = gaussian_run.fchk2chk.Get_fchk(File_name.replace('.fchk',''))
-                        shutil.copy(File_name.replace('.fchk','.chk'), Jobchk) 
+                        ground_checkpoint = Path(File_name).with_suffix('.chk')
+                        if not ground_checkpoint.is_file():
+                            gaussian_run.fchk2chk.Get_fchk(ground_checkpoint.stem)
+                        shutil.copy(ground_checkpoint, Jobchk)
                         ReadFrom = 'chk'
                         # Initialization of molecular coordinate
                         atm, X, Y, Z = [], [], [], []
@@ -1765,10 +1775,10 @@ class GaussianDFTRun:
                     if has_checkpoint:
                         if is_nac_source:
                             nac_source = (Jobchk, TotalCharge, SpinMulti, targetstate, TDstate_info)
-                        if is_nac_source and not preserve_ktlc_checkpoints:
+                        if is_nac_source and not preserve_checkpoints:
                             gaussian_run.chk2fchk.Get_chklist(1, keep=Jobchk)
                         else:
-                            gaussian_run.chk2fchk.Get_chklist(0 if preserve_ktlc_checkpoints else 1)
+                            gaussian_run.chk2fchk.Get_chklist(0 if preserve_checkpoints else 1)
                     output_dic[i]['log_0'] = 'normal'
                     continue
                 if has_checkpoint:
@@ -1790,8 +1800,9 @@ class GaussianDFTRun:
             execution_options = {}
             is_ground_optimization = (i == 0 and targetstate == 0 and 'opt' in job_thisstate
                                       and not self.geom_spec and self.basis != 'fchk')
-            if is_ground_optimization and calculation_cache.has_gaussian_geometry():
-                execution_options['reseed'] = lambda geometry, remaining: self._reseed_ktlc_geometry(
+            if (is_ground_optimization and (functional_para_opt or ReadFrom in ('sdf', 'xyz'))
+                    and calculation_cache.has_gaussian_geometry()):
+                execution_options['reseed'] = lambda geometry, remaining: self._rebuild_gaussian_checkpoint(
                     JobNameState, geometry, remaining)
             job_state = gaussian_run.Exe_Gaussian.exe_Gaussian(
                 JobNameState, self.timexe, self.error, **execution_options)
@@ -1822,7 +1833,7 @@ class GaussianDFTRun:
                 if is_nac_source:
                     nac_source = (Jobchk, TotalCharge, SpinMulti, targetstate, TDstate_info)
                 kept_checkpoint = fluor_checkpoint or (nac_source[0] if nac_source else None)
-                if preserve_ktlc_checkpoints:
+                if preserve_checkpoints:
                     gaussian_run.chk2fchk.Get_chklist(0)
                 elif kept_checkpoint is None:
                     gaussian_run.chk2fchk.Get_chklist(1)
@@ -1917,7 +1928,7 @@ class GaussianDFTRun:
                                          coordinates, checkpoint, output_sum, first_index)
             if geometry == 'input' and checkpoint:
                 Path(checkpoint).unlink(missing_ok=True)
-        if fluor_checkpoint and nac_source is None and Path(fluor_checkpoint).with_suffix('.fchk').is_file():
+        if not preserve_checkpoints and fluor_checkpoint and nac_source is None and Path(fluor_checkpoint).with_suffix('.fchk').is_file():
             Path(fluor_checkpoint).unlink(missing_ok=True)
 
         if 'optspin' in option_dict:

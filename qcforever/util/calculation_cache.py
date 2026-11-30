@@ -22,6 +22,7 @@ import uuid
 _active = ContextVar('qcforever_calculation_cache', default=None)
 DIRECTORY = '.qcforever'
 _KTLC_RECORD = 'ktlc_reuse'
+_COMPLETED_RECORD = 'calculation_reuse'
 
 
 def _hash(path):
@@ -210,9 +211,15 @@ class CalculationCache:
         self.ktlc_job = ktlc_job
         self.ktlc = {}
         self.previous_ktlc = {}
+        self.previous_completed = {}
         self.previous_result = {}
         self.completed = {}
+        self.conformer = None
         self.request_key = None
+
+    @property
+    def saved_stages(self):
+        return self.previous_ktlc.get('stages') or self.previous_completed.get('stages', {})
 
     def prepare(self, directory, source=None):
         directory = Path(directory).absolute()
@@ -243,15 +250,19 @@ class CalculationCache:
                 self.protected.add(Path(source).resolve().relative_to(directory).parts[0])
             except (ValueError, IndexError):
                 pass
-        if self.ktlc_job:
-            self.protected.add(self.ktlc_job + '.pkl')
-            self.protected.add('qcforever-history')
-            if self.enabled:
-                self.previous_result = _read_result(directory / (self.ktlc_job + '.pkl'))
-                previous = self.previous_result.get(_KTLC_RECORD)
-                if (self.previous_result.get('log') == 'normal' and isinstance(previous, dict)
-                        and previous.get('schema') == 1 and previous.get('backend') == self.backend):
-                    self.previous_ktlc = previous
+        pickle_name = (self.ktlc_job or directory.name) + '.pkl'
+        self.protected.update({pickle_name, 'qcforever-history'})
+        if self.enabled:
+            self.previous_result = _read_result(directory / pickle_name)
+            if self.previous_result.get('log') == 'normal':
+                for name, attribute in ((_KTLC_RECORD, 'previous_ktlc'),
+                                        (_COMPLETED_RECORD, 'previous_completed')):
+                    previous = self.previous_result.get(name)
+                    if (isinstance(previous, dict) and previous.get('schema') == 1
+                            and previous.get('backend') == self.backend
+                            and isinstance(previous.get('stages'), dict)):
+                        setattr(self, attribute, previous)
+            if self.ktlc_job:
                 record = state / 'ktlc.json'
                 if record.is_file():
                     saved = json.loads(record.read_text())
@@ -296,10 +307,10 @@ class CalculationCache:
         _json(self.state / 'ktlc.json', self.ktlc)
 
     def selected_conformer(self, source, charge, multiplicity, identity=None):
-        if not self.ktlc_job or not self.enabled:
+        if not self.enabled or (identity is None and not self.ktlc_job):
             return None
         source_key = [_hash(source), int(charge), int(multiplicity)]
-        for results in (self.ktlc, self.previous_ktlc):
+        for results in (self.ktlc, self.previous_ktlc, self.previous_completed):
             saved = results.get('conformer', {})
             if (saved.get('source') != source_key
                     or (identity is not None and saved['identity'] != identity)):
@@ -312,13 +323,16 @@ class CalculationCache:
                         and selected.read_text() == saved['structure']):
                     shutil.move(details, Path.cwd() / details.name)
                     break
-            self.save_ktlc('conformer', saved)
+            if self.ktlc_job:
+                self.save_ktlc('conformer', saved)
+            else:
+                self.conformer = saved
             self.steps.append(dict(job='optconf', action='reused',
-                                   reason='verified KTLC conformer selection', key=saved['identity']))
+                                   reason='verified completed conformer selection', key=saved['identity']))
             return saved['summary'].copy()
 
     def _saved_stage(self, key, program, required):
-        entry = self.previous_ktlc.get('stages', {}).get(key)
+        entry = self.saved_stages.get(key)
         if not entry or entry['program'] != program:
             return None
         logfile = required[0]
@@ -358,19 +372,57 @@ class CalculationCache:
         if successful(self.backend, entry['input'], log.decode(errors='replace')):
             return log
 
-    def _gaussian_reseed(self, key, program, logfile, recover):
-        entry = self.previous_ktlc.get('stages', {}).get(key)
-        geometry = self.previous_ktlc.get('gaussian_geometries', {}).get(key)
-        if geometry is None or not entry or entry['program'] != program or entry['logfile'] != logfile:
-            return None
-        for root in self._history_roots():
-            log = self._saved_log(entry, root)
-            if log is not None and b'Stationary point found' in log:
-                if recover(geometry):
-                    self.save_ktlc('gaussian_geometries', dict(
-                        self.ktlc.get('gaussian_geometries', {}), **{key: geometry}))
-                    return log
+    def _gaussian_reseed(self, key, program, required, recover):
+        logfile = required[0]
+        if self.ktlc_job:
+            entry = self.saved_stages.get(key)
+            geometry = self.previous_ktlc.get('gaussian_geometries', {}).get(key)
+            if geometry is None or not entry or entry['program'] != program or entry['logfile'] != logfile:
                 return None
+            for root in self._history_roots():
+                log = self._saved_log(entry, root)
+                if log is not None and b'Stationary point found' in log:
+                    if recover(geometry):
+                        self.save_ktlc('gaussian_geometries', dict(
+                            self.ktlc.get('gaussian_geometries', {}), **{key: geometry}))
+                        return log
+                    return None
+            return None
+
+        cached = self.index['entries'].get(key)
+        if cached and cached['program'] == program:
+            root = self.state / cached['snapshot']
+            path = root / logfile
+            if (root.resolve().is_relative_to((self.state / 'cache').resolve())
+                    and any(not (root / name).exists() for name in required[1:])
+                    and path.is_file()):
+                log = path.read_bytes()
+                if (hashlib.sha256(log).hexdigest() == cached['files'].get(logfile)
+                        and successful('gaussian', cached['input'], log.decode(errors='replace'))
+                        and self._rebuild_optimized_geometry(log, cached, recover)):
+                    return log
+
+        entry = self.saved_stages.get(key)
+        if entry and entry['program'] == program and entry['logfile'] == logfile:
+            for root in self._history_roots():
+                log = self._saved_log(entry, root)
+                if log is not None:
+                    return log if self._rebuild_optimized_geometry(log, entry, recover) else None
+
+    @staticmethod
+    def _rebuild_optimized_geometry(log, entry, recover):
+        if b'Optimization completed.' not in log and b'Stationary point found.' not in log:
+            return False
+        from qcforever.gaussian_run.parse_log import parse_log
+        text = log.decode(errors='replace')
+        geometry = entry.get('optimized_geometry') or parse_log.optimized_geometry(text)
+        if not geometry:
+            return False
+        try:
+            energy = parse_log.final_scf_energy(text)
+        except ValueError:
+            return False
+        return recover(dict(geometry, energy=energy))
 
     def _finished_stages(self):
         records = {}
@@ -398,9 +450,11 @@ class CalculationCache:
                     artifact_hashes[filename] = _hash(artifact)
                 if artifact_hashes[filename] == digest:
                     files[filename] = digest
-            records[key] = dict(input=entry['input'], program=entry['program'],
+            records[key] = dict(input=entry['input'], program=entry['program'], variant=entry['variant'],
                                 logfile=logfile, log_range=(start, len(log)),
                                 log_hash=entry['files'][logfile], files=files)
+            if 'optimized_geometry' in entry:
+                records[key]['optimized_geometry'] = entry['optimized_geometry']
         return records
 
     def _entry_ok(self, entry, program, required):
@@ -461,25 +515,25 @@ class CalculationCache:
                 self.steps.append(dict(job=name, action='reused', reason=reason, key=key))
                 self.completed[key] = (name, entry)
                 return 'normal' if self.backend != 'gamess' else ''
-        if self.enabled and self.previous_ktlc:
+        if self.enabled and self.saved_stages:
             saved = self._saved_stage(key, program, required)
             if saved is not None:
                 log, files = saved
                 Path(required[0]).write_bytes(log)
                 for filename, source in files.items():
                     shutil.copyfile(source, filename)
-                self.steps.append(dict(job=name, action='reused', reason='verified stage from the completed KTLC result', key=key))
+                self.steps.append(dict(job=name, action='reused', reason='verified stage from the completed result pickle', key=key))
                 self._store(key, text, program, name, required)
                 return 'normal' if self.backend != 'gamess' else ''
-            if recover is not None:
-                log = self._gaussian_reseed(key, program, required[0], recover)
-                if log is not None and all(Path(path).is_file() for path in required[1:]):
-                    Path(required[0]).write_bytes(log)
-                    self.steps.append(dict(job=name, action='reused', key=key,
-                                           reason='restored optimized geometry and rebuilt Gaussian SCF'))
-                    self._store(key, text, program, name, required)
-                    return 'normal'
-        if self.enabled and entry is None:
+        if self.enabled and recover is not None:
+            log = self._gaussian_reseed(key, program, required, recover)
+            if log is not None and all(Path(path).is_file() for path in required[1:]):
+                Path(required[0]).write_bytes(log)
+                self.steps.append(dict(job=name, action='reused', key=key,
+                                       reason='restored optimized geometry and rebuilt Gaussian SCF'))
+                self._store(key, text, program, name, required)
+                return 'normal'
+        if self.enabled and entry is None and not self.saved_stages:
             legacy = self._legacy_candidate(name, text, deps, required)
             if legacy is not None:
                 for path in self._outputs(legacy, name, required):
@@ -532,15 +586,7 @@ class CalculationCache:
             if old.resolve().is_relative_to((self.state / 'cache').resolve()) and old.is_dir():
                 shutil.rmtree(old)
 
-    def _clear_cache(self):
-        root = self.state / 'cache'
-        if root.exists() or root.is_symlink():
-            shutil.rmtree(root)
-        if self.index['entries']:
-            self.index['entries'].clear()
-            _json(self.state / 'index.json', self.index)
-
-    def _finish_ktlc(self, result, pickle_name):
+    def _finish_result(self, result, pickle_name):
         path = self.directory / pickle_name if pickle_name else None
         if not isinstance(result, dict):
             return
@@ -551,9 +597,17 @@ class CalculationCache:
                 _pickle(path, result)
             return
         if path is not None:
-            result[_KTLC_RECORD] = dict(self.ktlc, schema=1, backend=self.backend,
-                                        stages=self._finished_stages(),
-                                        request_key=self.request_key if self.ktlc.get('tuning') else None)
+            record = dict(schema=1, backend=self.backend, stages=self._finished_stages(),
+                          request_key=self.request_key)
+            if self.ktlc_job:
+                record.update(self.ktlc)
+                if not self.ktlc.get('tuning'):
+                    record['request_key'] = None
+                result[_KTLC_RECORD] = record
+            else:
+                if self.conformer is not None:
+                    record['conformer'] = self.conformer
+                result[_COMPLETED_RECORD] = record
             _pickle(path, result)
         try:
             self._preserve_history_files()
@@ -562,17 +616,17 @@ class CalculationCache:
             self.lock = None
             shutil.rmtree(obsolete)
         except OSError as exc:
-            print(f'Could not remove KTLC recovery data in {self.directory}: {exc}', flush=True)
+            print(f'Could not remove recovery data in {self.directory}: {exc}', flush=True)
 
     def _preserve_history_files(self):
         """Keep other files a user may have placed in an existing job directory."""
         history = self.state / 'history'
         outputs = {'.com', '.gjf', '.inp', '.log', '.out', '.chk', '.fchk',
                    '.xyz', '.gbw', '.hess', '.dat', '.pkl'}
-        jobs = {self.ktlc_job}
+        jobs = {self.ktlc_job or self.directory.name}
         for entry in self.index['entries'].values():
             jobs.update(Path(name).stem for name in entry.get('files', {}) if Path(name).suffix.lower() in outputs)
-        for entry in self.previous_ktlc.get('stages', {}).values():
+        for entry in self.saved_stages.values():
             jobs.add(Path(entry['logfile']).stem)
             jobs.update(Path(name).stem for name in entry['files'])
         jobs.update(job + '.readfc' for job in tuple(jobs))
@@ -590,7 +644,7 @@ class CalculationCache:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(path, destination)
 
-    def finish(self, result=None, *, pickle_name=None, cleanup_cache=False):
+    def finish(self, result=None, *, pickle_name=None):
         report = {'policy': 'reuse' if self.enabled else 'fresh', 'backend': self.backend,
                   'reused': sum(s['action'] == 'reused' for s in self.steps),
                   'executed': sum(s['action'] == 'executed' for s in self.steps),
@@ -600,16 +654,7 @@ class CalculationCache:
                 result['reuse_report'] = report
             if self.directory is not None:
                 _json(self.state / 'reuse-report.json', report)
-                if self.ktlc_job:
-                    self._finish_ktlc(result, pickle_name)
-                elif isinstance(result, dict) and pickle_name is not None:
-                    _pickle(self.directory / pickle_name, result)
-                if (not self.ktlc_job and cleanup_cache and isinstance(result, dict) and result.get('log') == 'normal'
-                        and report['failed'] == 0):
-                    try:
-                        self._clear_cache()
-                    except OSError as exc:
-                        print(f'Could not remove calculation cache in {self.state}: {exc}', flush=True)
+                self._finish_result(result, pickle_name)
         finally:
             if self.lock is not None:
                 self.lock.unlink(missing_ok=True)
@@ -637,19 +682,34 @@ def previous_output(path):
     return path
 
 
+def unchanged_completed_result(job, session):
+    if not session.enabled or not session.request_key:
+        return None
+    directory = Path.cwd() / job
+    if directory.is_symlink() or (directory / DIRECTORY).exists():
+        return None
+    result = _read_result(directory / (job + '.pkl'))
+    record = result.get(_COMPLETED_RECORD, {})
+    if (result.get('log') != 'normal' or not isinstance(record, dict) or record.get('schema') != 1
+            or record.get('backend') != session.backend or record.get('request_key') != session.request_key):
+        return None
+    steps = [dict(step, action='reused', reason='matching completed request in the result pickle')
+             for step in result['reuse_report']['steps']]
+    result['reuse_report'] = dict(policy='reuse', backend=session.backend,
+                                  reused=len(steps), executed=0, failed=0, steps=steps)
+    return result
+
+
 def workflow(backend):
     def decorate(method):
         @wraps(method)
         def run(owner, *args, **kwargs):
-            cleanup_cache = getattr(owner, 'cleanup_cache', None)
-            if cleanup_cache is None:
-                cleanup_cache = os.environ.get('QCFOREVER_CLEANUP_CACHE') == '1'
-            if type(cleanup_cache) is not bool:
-                raise ValueError('cleanup_cache must be True, False or None')
             original_functional = getattr(owner, 'functional', '')
             original_parameters = getattr(owner, 'para_functional', None)
             functional = str(original_functional).strip().upper()
-            ktlc_job = Path(owner.in_file).stem if functional.startswith('KTLC-') else None
+            source = getattr(owner, 'in_file', None)
+            job = Path(source).stem if source else None
+            ktlc_job = job if functional.startswith('KTLC-') else None
             session = CalculationCache(backend, getattr(owner, 'reuse', True),
                                        getattr(owner, 'gamessversion', None) if backend == 'gamess' else None,
                                        ktlc_job=ktlc_job)
@@ -657,6 +717,12 @@ def workflow(backend):
                 from .ktlc_reuse import request_key, unchanged_result
                 session.request_key = request_key(owner, session)
                 saved = unchanged_result(session)
+                if saved is not None:
+                    return saved
+            elif job and functional and hasattr(owner, 'value') and getattr(owner, 'pklsave', False):
+                from .ktlc_reuse import request_key
+                session.request_key = request_key(owner, session)
+                saved = unchanged_completed_result(job, session)
                 if saved is not None:
                     return saved
             token = _active.set(session)
@@ -667,9 +733,9 @@ def workflow(backend):
             finally:
                 try:
                     pickle_name = None
-                    if isinstance(result, dict) and getattr(owner, 'pklsave', False) and session.directory:
-                        pickle_name = Path(owner.in_file).stem + '.pkl'
-                    session.finish(result, pickle_name=pickle_name, cleanup_cache=cleanup_cache)
+                    if job and isinstance(result, dict) and getattr(owner, 'pklsave', False) and session.directory:
+                        pickle_name = job + '.pkl'
+                    session.finish(result, pickle_name=pickle_name)
                 finally:
                     if ktlc_job:
                         owner.functional = original_functional
@@ -689,9 +755,9 @@ def execute(backend, name, text, callback, executable=None, *, required_outputs=
 def remember_gaussian_geometry(name, formatted_checkpoint):
     """Save full-precision coordinates independently of restart file retention."""
     session = _active.get()
-    if session is None or not session.ktlc_job:
+    if session is None:
         return
-    matches = [key for key, (job, entry) in session.completed.items()
+    matches = [(key, entry) for key, (job, entry) in session.completed.items()
                if job == name and re.search(r'^\s*Opt=\(', entry['input'], re.I | re.M)]
     if len(matches) != 1:
         return
@@ -702,14 +768,23 @@ def remember_gaussian_geometry(name, formatted_checkpoint):
         return
     geometry = dict(atoms=list(atoms), coordinates=[[float(v) for v in row] for row in zip(x, y, z)],
                     charge=int(charge), multiplicity=int(mult))
-    geometries = session.ktlc.get('gaussian_geometries', {}).copy()
-    geometries[matches[0]] = geometry
-    session.save_ktlc('gaussian_geometries', geometries)
+    key, entry = matches[0]
+    if session.ktlc_job:
+        geometries = session.ktlc.get('gaussian_geometries', {}).copy()
+        geometries[key] = geometry
+        session.save_ktlc('gaussian_geometries', geometries)
+    else:
+        entry['optimized_geometry'] = geometry
+        _json(session.state / 'index.json', session.index)
 
 
 def has_gaussian_geometry():
     session = _active.get()
-    return bool(session and session.enabled and session.previous_ktlc.get('gaussian_geometries'))
+    return bool(session and session.enabled and (
+        session.previous_ktlc.get('gaussian_geometries')
+        or any(re.search(r'^\s*Opt=\(', entry['input'], re.I | re.M)
+               for entry in (*session.index['entries'].values(), *session.saved_stages.values())
+               if 'input' in entry)))
 
 
 def previous_hessian(backend, name, text, executable=None):
@@ -738,11 +813,12 @@ def previous_hessian(backend, name, text, executable=None):
                 except ValueError:
                     continue
             return path
-        for entry in session.previous_ktlc.get('stages', {}).values():
+        for entry in session.saved_stages.values():
             old = entry['input']
             artifact = name + ('.hess' if backend == 'orca' else '.dat')
             digest = entry['files'].get(artifact)
-            if (not digest or entry['program'] != program or not calculates_hessian(backend, old)
+            if (not digest or entry['program'] != program or entry.get('variant', session.variant) != session.variant
+                    or not calculates_hessian(backend, old)
                     or recipe(backend, old) != expected):
                 continue
             for root in session._history_roots():
@@ -791,9 +867,6 @@ def conformer_workflow(method):
                     'backend': backend, 'config': config.to_mapping(),
                     'program': _program('orca', config.relaxation.get('xtb_executable', 'xtb')) if backend == 'xtb' else _program('gaussian')}
         key = 'conformer-' + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-        summary = session.selected_conformer(infilename, charge, multiplicity, key)
-        if summary is not None:
-            return summary
         entry = session.index['entries'].get(key)
         reason = 'no completed search with matching structure, state and settings'
         if session.enabled and entry:
@@ -811,11 +884,13 @@ def conformer_workflow(method):
                     shutil.copyfile(root / name, destination)
                 result = json.loads(Path('conformer_search/summary.json').read_text())
                 if str(result.get('state', '')).startswith('succeeded'):
-                    if session.ktlc_job:
-                        _store_ktlc_conformer(session, infilename, charge, multiplicity, key, result)
+                    _store_conformer(session, infilename, charge, multiplicity, key, result)
                     session.steps.append(dict(job='optconf', action='reused', reason='verified completed conformer search', key=key))
                     return result
             reason = 'conformer search outputs are incomplete or were modified'
+        summary = session.selected_conformer(infilename, charge, multiplicity, key)
+        if summary is not None:
+            return summary
         step = dict(job='optconf', action='executed', reason=reason if session.enabled else 'reuse=False', key=key)
         session.steps.append(step)
         try:
@@ -825,8 +900,8 @@ def conformer_workflow(method):
             raise
         selected = Path('optimized_structures.sdf')
         if str(result.get('state', '')).startswith('succeeded') and selected.is_file():
+            _store_conformer(session, infilename, charge, multiplicity, key, result)
             if session.ktlc_job:
-                _store_ktlc_conformer(session, infilename, charge, multiplicity, key, result)
                 return result
             snapshot = Path('cache') / (key + '-' + uuid.uuid4().hex[:8])
             root = session.state / snapshot
@@ -845,8 +920,12 @@ def conformer_workflow(method):
     return run
 
 
-def _store_ktlc_conformer(session, source, charge, multiplicity, key, summary):
-    session.save_ktlc('conformer', dict(
+def _store_conformer(session, source, charge, multiplicity, key, summary):
+    record = dict(
         source=[_hash(source), int(charge), int(multiplicity)], identity=key,
         structure=Path('optimized_structures.sdf').read_text(), summary=summary,
-    ))
+    )
+    if session.ktlc_job:
+        session.save_ktlc('conformer', record)
+    else:
+        session.conformer = record

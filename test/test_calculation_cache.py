@@ -1,6 +1,6 @@
 """Reuse contracts across all engines, without installed Gaussian or GAMESS."""
 
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager
 import json
 import os
 from pathlib import Path
@@ -95,40 +95,56 @@ def test_matching_stage_is_reused_and_old_files_are_preserved(tmp_path, backend)
     assert json.loads((folder/'.qcforever/reuse-report.json').read_text())['reused'] == 1
 
 
+@pytest.mark.parametrize('backend', ['gaussian', 'gamess', 'orca'])
 @pytest.mark.parametrize('incomplete_status', ['timeout', 'normal'])
-def test_cache_cleanup_keeps_completed_stages_until_the_workflow_succeeds(tmp_path, monkeypatch, incomplete_status):
-    monkeypatch.setenv('QCFOREVER_CLEANUP_CACHE', '1')
-    folder = tmp_path / 'job'
+def test_cache_cleanup_keeps_completed_stages_until_the_workflow_succeeds(
+        tmp_path, monkeypatch, backend, incomplete_status):
+    monkeypatch.chdir(tmp_path)
+    Path('mol.xyz').write_text('molecule input')
+    folder = tmp_path / 'mol'
     calls = []
 
     def complete_stage(name):
         calls.append(name)
-        return complete('gaussian', name)
+        return complete(backend, name)
 
-    @cache.workflow('gaussian')
-    def run(owner, retry):
+    @cache.workflow(backend)
+    def run(owner, fail=False):
         cache.prepare_directory(folder)
-        monkeypatch.chdir(folder)
-        cache.execute('gaussian', 'mol', example('gaussian'), lambda: complete_stage('mol'))
-        if not retry and incomplete_status == 'timeout':
-            return {'log': 'timeout'}
-        cache.execute('gaussian', 'freq', example('gaussian').replace('%chk=mol', '%chk=freq'),
-                      lambda: complete_stage('freq') if retry else 'abnormal')
+        with chdir(folder):
+            cache.execute(backend, 'mol', example(backend), lambda: complete_stage('mol'))
+            if owner.value == 'extended':
+                if fail and incomplete_status == 'timeout':
+                    return {'log': 'timeout'}
+                second_input = example(backend).replace('%chk=mol', '%chk=freq').replace('.74', '.75')
+                cache.execute(backend, 'freq', second_input,
+                              lambda: 'abnormal' if fail else complete_stage('freq'))
         return {'log': 'normal', 'Energy': [-1, 0]}
 
-    owner = SimpleNamespace(in_file='mol.xyz', pklsave=True)
-    run(owner, retry=False)
+    owner = SimpleNamespace(in_file='mol.xyz', pklsave=True, functional='B3LYP', value='base')
+    first = run(owner)
     state = folder / '.qcforever'
-    assert list((state / 'cache').glob('*/mol.chk'))
+    assert not state.exists()
+    pickle_path = folder / 'mol.pkl'
+    assert pickle.loads(pickle_path.read_bytes()) == first
 
-    result = run(owner, retry=True)
+    owner.value = 'extended'
+    partial = run(owner, fail=True)
+    assert partial['reuse_report']['steps'][0]['reason'] == 'verified stage from the completed result pickle'
+    assert list((state / 'cache').glob('*/mol.log'))
+    assert pickle.loads(pickle_path.read_bytes()) == first
+
+    result = run(owner)
     assert calls == ['mol', 'freq']
-    assert result['reuse_report']['reused'] == 1
-    assert not (state / 'cache').exists()
-    assert json.loads((state / 'index.json').read_text())['entries'] == {}
-    assert json.loads((state / 'reuse-report.json').read_text()) == result['reuse_report']
-    assert pickle.loads((folder / 'mol.pkl').read_bytes()) == result
-    assert (folder / 'mol.chk').is_file() and (folder / 'freq.log').is_file()
+    assert result['reuse_report']['steps'][0]['reason'] == 'matching input, dependencies, executable and verified outputs'
+    assert not state.exists()
+    assert pickle.loads(pickle_path.read_bytes()) == result
+    assert (folder / 'freq.log').is_file()
+
+    repeated = run(owner)
+    assert repeated['reuse_report']['reused'] == 2
+    assert all('completed request' in step['reason'] for step in repeated['reuse_report']['steps'])
+    assert not state.exists() and calls == ['mol', 'freq']
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'gamess', 'orca'])
@@ -346,8 +362,10 @@ def test_gaussian_checkpoint_retention_and_job_status(tmp_path, monkeypatch, sta
     checkpoints = [p for p in Path('water').rglob('*') if p.suffix.lower() in {'.chk', '.fchk'}]
     if restart:
         assert {p.name for p in checkpoints} >= {'water_State0_1_0.chk', 'water_State0_1_0.fchk', 'previous.FCHK'}
-    else:
+    elif status == 'normal':
         assert not checkpoints
+    else:
+        assert all('.qcforever' in path.parts for path in checkpoints)
     assert list(Path('water').glob('*.log')) and Path('water/water.pkl').is_file()
 
 
@@ -434,7 +452,7 @@ def test_real_workflow_reuses_base_and_adds_only_new_stage(tmp_path,monkeypatch,
         result=getattr(job,method)()
         assert result['log']=='normal',result
         assert Path('mol/mol.pkl').is_file()
-        assert Path('mol/.qcforever').exists() == (functional == 'B3LYP')
+        assert not Path('mol/.qcforever').exists()
     assert len(calls)==(2 if backend=='gaussian' else 3)
     assert len(selections) == (functional != 'B3LYP')
     assert result['reuse_report']['reused'] == (2 if backend=='gaussian' else 3) + len(selections)
@@ -492,6 +510,73 @@ def test_gaussian_ktlc_uses_saved_checkpoint_or_rebuilds_scf(tmp_path, monkeypat
         path.unlink()
     assert job.run_gaussian()['reuse_report']['executed'] == 0
     assert len(calls) == (2 if restart else 3)
+
+
+@pytest.mark.parametrize('old_cache, different_scf', [(False, False), (True, False), (False, True)])
+def test_gaussian_opt_freq_resumes_after_checkpoint_cleanup(tmp_path, monkeypatch, old_cache, different_scf):
+    monkeypatch.chdir(tmp_path)
+    Path('mol.xyz').write_text('2\n0 1\nH 0 0 0\nH 0 0 .74\n')
+    monkeypatch.setattr(GaussianRunPack.check_resource, 'respec_cores', lambda n: n)
+    monkeypatch.setattr(GaussianRunPack.check_resource, 'respec_memory', lambda **kwargs: '1GB')
+    monkeypatch.setattr(GaussianRunPack.gaussian_run.chk2fchk, 'Get_chklist', lambda *args: None)
+    monkeypatch.setattr(GaussianRunPack.gaussian_run.Get_MolCoordinate_fchk, 'Get_fchklist2xyz', lambda: None)
+    monkeypatch.setattr(GaussianRunPack.GaussianDFTRun, 'Extract_values', lambda *args: {})
+    calls = []
+
+    def execute(name, *args):
+        text = Path(name + '.com').read_text()
+        calls.append(text)
+        complete('gaussian', name)
+        if 'Opt=' in text:
+            log = Path(name + '.log')
+            log.write_text(' Charge = 0 Multiplicity = 1\n'
+                           ' Standard orientation:\n'
+                           ' ---------------------------------------------------------------------\n'
+                           ' Center     Atomic      Atomic             Coordinates (Angstroms)\n'
+                           ' Number     Number       Type             X           Y           Z\n'
+                           ' ---------------------------------------------------------------------\n'
+                           '      1          1           0        0.000000    0.000000    0.000000\n'
+                           '      2          1           0        0.000000    0.000000    0.846684\n'
+                           ' ---------------------------------------------------------------------\n'
+                           ' Optimization completed.\n' + log.read_text())
+        elif 'Freq=' not in text and different_scf:
+            log = Path(name + '.log')
+            log.write_text(log.read_text().replace('= -1.0', '= -0.9'))
+        Path(name + '.fchk').write_text(
+            'test\nopt b3lyp\nNumber of atoms I 2\nCharge I 0\nMultiplicity I 1\n'
+            'Atomic numbers I N= 2\n1 1\nCurrent cartesian coordinates R N= 6\n0 0 0 0 0 1.6\n')
+        return 'normal'
+
+    monkeypatch.setattr(Exe_Gaussian, '_exe_Gaussian', execute)
+    for options in ('opt', 'opt freq'):
+        job = GaussianRunPack.GaussianDFTRun('B3LYP', 'STO-3G', 1, options, 'mol.xyz', restart=False)
+        with monkeypatch.context() as patch:
+            if options == 'opt' and old_cache:
+                patch.setattr(cache.CalculationCache, '_finish_result', lambda *args: None)
+            result = job.run_gaussian()
+        assert result['log'] == 'normal', result
+        assert not list(Path('mol').rglob('*.chk'))
+        if options == 'opt' and old_cache:
+            index_path = Path('mol/.qcforever/index.json')
+            index = json.loads(index_path.read_text())
+            for entry in index['entries'].values():
+                del entry['optimized_geometry']
+            index_path.write_text(json.dumps(index))
+        else:
+            assert not Path('mol/.qcforever').exists()
+    opt, scf, *remaining = calls
+    if different_scf:
+        retry, = remaining[:-1]
+        assert 'Opt=' in retry
+    else:
+        assert len(remaining) == 1
+    freq = remaining[-1]
+    assert 'Opt=' in opt and 'Opt=' not in scf and 'Opt=' not in freq
+    assert ('0.846684000000' if old_cache else '0.846683537445') in scf
+    assert 'Freq=(Raman)' in freq
+    assert [step['action'] for step in result['reuse_report']['steps']] == [
+        'executed' if different_scf else 'reused', 'executed',
+    ]
 
 
 def test_ktlc_can_reopen_an_abandoned_advisory_lock(tmp_path):

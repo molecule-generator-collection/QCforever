@@ -128,7 +128,15 @@ def legacy_inputs(owner, result):
     for step in result.get('reuse_report', {}).get('steps', ()):
         if step.get('action') not in {'executed', 'reused'}:
             continue
-        entry = session.index['entries'].get(step.get('key'))
+        key = step.get('key')
+        entry = session.index['entries'].get(key)
+        if entry is None:
+            saved = session.saved_stages.get(key)
+            if (saved and saved['program'] == program and saved.get('variant', session.variant) == session.variant
+                    and saved['logfile'] == step['job'] + '.log'
+                    and any(session._saved_log(saved, root) is not None for root in session._history_roots())):
+                yield step['job'], saved['input']
+            continue
         if (not entry or entry.get('program') != program or entry.get('variant') != session.variant
                 or not entry.get('input')):
             continue
