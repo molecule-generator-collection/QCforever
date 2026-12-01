@@ -69,6 +69,22 @@ def parse_excited_dipole(token):
     return int(state), geometry
 
 
+def _force_constants(value, backend, option):
+    fc = value.lower()
+    choices = {'default': '', 'none': '', 'calcfc': 'CalcFC', 'calcall': 'CalcAll',
+               'readfc': 'ReadFC', 'rcfc': 'RCFC'}
+    if fc in choices:
+        fc = choices[fc]
+    elif re.fullmatch(r'recalcfc\s*=\s*[1-9]\d*', fc):
+        fc = 'RecalcFC=' + fc.split('=', 1)[1].strip()
+    else:
+        raise ValueError(f'Unsupported {option} FC value: {value}; '
+                         'use CalcFC, CalcAll, ReadFC, RCFC, RecalcFC=N, default or none')
+    if fc == 'RCFC' and backend != 'gaussian':
+        raise ValueError(f'{backend} does not support Gaussian RCFC; use ReadFC')
+    return fc
+
+
 def parse_excited_optimization(token, backend='gaussian'):
     """Read per-state optimization controls and the optional fluorescence NAC flag."""
     key, separator, argument = token.partition('=')
@@ -102,22 +118,33 @@ def parse_excited_optimization(token, backend='gaussian'):
     allow_auto = backend == 'gaussian' and key == 'fluor'
     if state < 1 and not (allow_auto and state == -1):
         raise ValueError(f'{key} state must be positive' + (' or -1 (brightest state)' if allow_auto else ''))
-    fc = values.get('fc', 'default').lower()
-    choices = {'default': '', 'none': '', 'calcfc': 'CalcFC', 'calcall': 'CalcAll',
-               'readfc': 'ReadFC', 'rcfc': 'RCFC'}
-    if fc in choices:
-        fc = choices[fc]
-    elif re.fullmatch(r'recalcfc\s*=\s*[1-9]\d*', fc):
-        fc = 'RecalcFC=' + fc.split('=', 1)[1].strip()
-    else:
-        raise ValueError(f'Unsupported {key} FC value: {values.get("fc")}; '
-                         'use CalcFC, CalcAll, ReadFC, RCFC, RecalcFC=N, default or none')
-    if fc == 'RCFC' and backend != 'gaussian':
-        raise ValueError(f'{backend} does not support Gaussian RCFC; use ReadFC')
+    fc = _force_constants(values.get('fc', 'default'), backend, key)
     spec = {'state': state, 'fc': fc}
     if 'nac' in values:
         spec['nac'] = True
     return spec
+
+
+def gaussian_optimization(argument):
+    """Translate a portable FC field to the native Gaussian Opt control."""
+    body = argument.strip()
+    if body.startswith('(') and body.endswith(')'):
+        body = body[1:-1]
+    fields = body.split(',')
+    explicit = []
+    for i, field in enumerate(fields):
+        key, sep, value = field.partition('=')
+        if sep and key.strip().lower() == 'fc':
+            explicit.append((i, value.strip()))
+    if not explicit:
+        return body
+    if len(explicit) > 1 or any(re.fullmatch(
+            r'(?:CalcFC|CalcAll|CalcHFFC|ReadFC|RCFC|ReadCartesianFC|RecalcFC\s*=.*)',
+            field.strip(), re.I) for field in fields):
+        raise ValueError('Specify ground-state FC only once')
+    index, value = explicit[0]
+    fields[index] = _force_constants(value, 'gaussian', 'opt')
+    return ', '.join(field.strip() for field in fields if field.strip())
 
 
 def ground_optimization(argument, backend):
@@ -131,16 +158,20 @@ def ground_optimization(argument, backend):
             if seen_level:
                 raise ValueError('Specify optimization convergence only once')
             seen_level = True
-            if backend == 'gamess' and item.lower() != 'normal':
-                raise ValueError('GAMESS opt supports FC controls and normal convergence only')
-            level = item.lower()
+            if backend == 'gamess':
+                if item.lower() not in ('normal', 'tight'):
+                    raise ValueError('GAMESS opt supports FC controls and normal or tight convergence')
+                # GAMESS input already uses the tight threshold OPTTOL=1.0E-5.
+            else:
+                level = item.lower()
         else:
-            if item.lower().startswith('fc='):
-                item = item[3:].strip()
+            key, sep, value = item.partition('=')
+            if sep and key.strip().lower() == 'fc':
+                item = value.strip()
             if seen_fc:
                 raise ValueError('Specify ground-state FC only once')
             seen_fc = True
-            fc = parse_excited_optimization('fluor=(FC=' + item + ')', backend)['fc']
+            fc = _force_constants(item, backend, 'opt')
     return level, fc
 
 

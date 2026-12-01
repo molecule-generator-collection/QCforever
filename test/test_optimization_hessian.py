@@ -6,11 +6,73 @@ import os
 
 import pytest
 
+from qcforever.gaussian_run.GaussianRunPack import GaussianDFTRun
+from qcforever.gaussian_run.parse_log import parse_log
 from qcforever.orca_run.OrcaRunPack import OrcaDFTRun
 from qcforever.gamess_run.GamessRunPack import GamessDFTRun
 from qcforever.util import calculation_cache as cache, check_resource
 from qcforever.gamess_run import Exe_Gamess
-from qcforever.util.calculation_options import ground_optimization
+from qcforever.util.calculation_options import gaussian_optimization, ground_optimization
+
+
+@pytest.mark.parametrize('control, separate_freq', [('Tight, cAlCaLl', False), ('CalcFC', True)])
+def test_gaussian_calcall_uses_optimization_frequencies(tmp_path, monkeypatch, control, separate_freq):
+    monkeypatch.chdir(tmp_path)
+    job = GaussianDFTRun('HF', 'STO-3G', 1, 'opt freq', 'hf.xyz')
+    job.chain_job('hf', True, {'opt': True, 'freq': True}, 0, 1, 0, 'xyz',
+                  element=['H', 'F'], atomX=[0, 0], atomY=[0, 0], atomZ=[0, .95],
+                  optoption=control)
+    script = Path('hf.com').read_text()
+    assert ('Freq=(Raman)' in script) == separate_freq
+    assert ('--Link1--' in script) == separate_freq
+
+
+def test_gaussian_reads_only_final_calcall_analysis(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    header = ''' Initial command:
+ ----------------------------------------
+ #uhf/sto-3g test Opt=(Tight, CalcAll, MaxCycles=100)
+ ----------------------------------------
+ Charge = 0 Multiplicity = 1
+ Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          1           0        0.000000    0.000000    0.000000
+      2          9           0        0.000000    0.000000    0.950000
+ ---------------------------------------------------------------------
+ SCF Done:  E(UHF) =  -98.0     A.U. after 5 cycles
+'''
+    modes = ''' Harmonic frequencies (cm**-1), IR intensities (KM/Mole), Raman scattering
+ Frequencies --   1500.0
+ IR Inten    --     10.0
+ Atom  AN      X      Y      Z
+    1   1   0.00   0.00   0.90
+    2   9   0.00   0.00  -0.10
+'''
+    thermal = ''' Sum of electronic and zero-point Energies= -97.9
+ Sum of electronic and thermal Energies= -97.8
+ Sum of electronic and thermal Enthalpies= -97.7
+ Sum of electronic and thermal Free Energies= -97.6
+                    KCal/Mol        Cal/Mol-Kelvin
+ Total                 1.0          2.0          3.0
+ Normal termination of Gaussian 16
+'''
+    log = Path('hf.log')
+    intermediate = header + modes.replace('1500.0', '1000.0')
+    log.write_text(intermediate + thermal)
+    assert 'freq_line' not in parse_log(log).Check_task()[0]
+    final_geometry = header[header.index(' Standard orientation:'):].replace('0.950000', '0.960000')
+    log.write_text(intermediate + ' -- Stationary point found.\n' + final_geometry + modes + thermal)
+    job = GaussianDFTRun('HF', 'STO-3G', 1, 'opt=calcall freq', 'hf.xyz')
+    result = job.Extract_values('hf', {'freq': True}, [], [])
+    assert result['freq'] == [1500.0]
+    assert result['IR'] == [10.0]
+    assert result['Raman'] == []
+    assert result['E_free'] == -97.6
+    assert result['freqmode'][2].tolist() == [[0.9, -0.1]]
+    assert result['frequency_context']['coordinates_angstrom'][1] == [0.0, 0.0, 0.96]
 
 
 @pytest.fixture
@@ -130,9 +192,10 @@ def test_missing_hessian_does_not_silently_fall_back(jobs, backend):
         make(jobs[backend], backend, 'ReadFC')
 
 
-def test_orca_ground_and_excited_fc_are_independent(jobs):
+@pytest.mark.parametrize('ground', ['opt=(tight,CalcAll)', 'opt=(FC = calcall, tight)'])
+def test_orca_ground_and_excited_fc_are_independent(jobs, ground):
     job = jobs['orca']
-    job.value = 'opt=(tight,FC=CalcAll) fluor=(FC=CalcFC,state=2)'
+    job.value = f'{ground} fluor=(FC=CalcFC,state=2)'
     options = job._options()
     assert options['opt'] == 'tight' and options['opt_fc'] == 'CalcAll'
     assert options['fluor'] == 2 and options['fluor_fc'] == 'CalcFC'
@@ -148,6 +211,12 @@ def test_gamess_unsupported_tddft_spin_is_rejected(jobs):
 def test_invalid_ground_controls_are_rejected(option):
     with pytest.raises(ValueError):
         ground_optimization(option, 'orca')
+
+
+@pytest.mark.parametrize('option', ['(FC=none,FC=CalcFC)', '(FC=CalcFC,CalcAll)', '(FC=RecalcFC=0)'])
+def test_gaussian_rejects_conflicting_or_invalid_explicit_fc(option):
+    with pytest.raises(ValueError, match='FC'):
+        gaussian_optimization(option)
 
 
 def test_gamess_version_change_prevents_hessian_reuse(jobs, tmp_path):
@@ -185,7 +254,7 @@ def test_gamess_workflow_keeps_fc_separate_and_reads_excited_hessian(jobs, monke
     assert 'HESS=CALC IHREP=0' in inputs['water_TDopt']
     assert 'IROOT=2' in inputs['water_TDopt']
     calls.clear()
-    job.value = 'opt=CalcAll energy fluor=(FC=ReadFC,state=2)'
+    job.value = 'opt=(FC=calcall, tight) energy fluor=(FC=ReadFC,state=2)'
     result = job.run_gamess()
     assert result['reuse_report']['reused'] == 2
     assert len(calls) == 1 and calls[0][0] == 'water_TDopt'

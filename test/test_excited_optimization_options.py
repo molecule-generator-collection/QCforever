@@ -147,6 +147,25 @@ def test_ground_calcall_never_leaks_to_excited_states(gaussian_workflow,excited)
     assert all('calcall' not in text.lower() for _,text in calls[1:])
 
 
+@pytest.mark.parametrize('option,native', [
+    ('opt=(FC=calcfc, tight)', 'CalcFC, tight'),
+    ('opt=(calcfc, tight)', 'calcfc, tight'),
+    ('opt=calcfc', 'calcfc'),
+    ('opt=(tight, FC = recalcfc = 5, MaxStep=10)', 'tight, RecalcFC=5, MaxStep=10'),
+    ('opt=(FC=default, tight)', 'tight'),
+])
+def test_gaussian_ground_fc_and_native_options(gaussian_workflow, option, native):
+    ground, excited = gaussian_workflow(option + ' fluor=(FC=CalcAll)')
+    assert f'Opt=({native}, MaxCycles=100)' in ground[1]
+    assert 'Opt=(CalcAll, MaxCycles=100)' in excited[1]
+
+
+def test_gaussian_grouped_calcall_reuses_optimization_frequencies(gaussian_workflow):
+    ground, = gaussian_workflow('opt=(FC=calcall, tight) freq')
+    assert 'Opt=(CalcAll, tight, MaxCycles=100)' in ground[1]
+    assert 'Freq=' not in ground[1]
+
+
 def test_force_constants_and_roots_are_independent_for_ground_singlet_and_triplet(gaussian_workflow):
     calls=gaussian_workflow('opt=calcall energy fluor=(FC=CalcFC, state=2) tadf=(state=1, FC=ReadFC)')
     assert len(calls)==3

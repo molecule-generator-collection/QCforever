@@ -15,7 +15,9 @@ from tempfile import TemporaryDirectory
 
 from qcforever import gaussian_run
 from qcforever.util import calculation_cache, ktlc_reuse
-from qcforever.util.calculation_options import cden_fukui, excited_options, parse_excited_dipole, requires_hessian
+from qcforever.util.calculation_options import (
+    cden_fukui, excited_options, gaussian_optimization, parse_excited_dipole, requires_hessian,
+)
 from qcforever.util.fukui import condensed_fukui
 from qcforever.util.imaginary_modes import NO_STABLE_MINIMUM, StationaryPoint, follow_imaginary_modes
 from qcforever.util import (
@@ -241,6 +243,8 @@ class GaussianDFTRun:
             output["polar_aniso"] = Polar_aniso[1]
         
         if is_freq:
+            if 'freq_line' not in job_index:
+                raise ValueError(f'No completed Gaussian vibrational analysis in {infilename}')
             freq_lines = Links_split[job_index['freq_line']]
             Freq, IR, Raman, E_zp,  E_t, E_enth, E_free, Ei, Cv, St = gaussian_run.Get_FreqPro.Extract_Freq(freq_lines) 
             VibX, VibY, VibZ = gaussian_run.Get_FreqPro.Extract_vibvec(freq_lines) 
@@ -259,7 +263,7 @@ class GaussianDFTRun:
                 output['frequency_context'] = frequency_seed.frequency_context(parse_log, freq_lines)
             for spectrum_type, intensities in (("IR", IR), ("Raman", Raman)):
                 reference_path = self.ref_spectrum_paths.get(spectrum_type)
-                if reference_path:
+                if reference_path and (spectrum_type != 'Raman' or Raman):
                     output.setdefault("Spectrum_similarity", {})[spectrum_type] = (
                         Spectrum_similarity.compare_with_file(
                             reference_path, Freq, intensities, spectrum_type
@@ -758,7 +762,9 @@ class GaussianDFTRun:
                                 run_type='volume', Newinput=False, 
                                 readchk='all', solvent=self.solvent) 
 
-            if 'freq' in option_dict: # freq == 1
+            frequencies_from_opt = run_opt == 'opt' and not td_tag and any(
+                control.strip().lower() == 'calcall' for control in optoption.split(','))
+            if 'freq' in option_dict and not frequencies_from_opt:
                 self.make_input(JobName, TotalCharge, SpinMulti, scf=scf_tag, 
                                 run_type='freq', TDDFT=td_tag, TDstate=TDstate_tag, target=targetstate,  
                                 Newinput=False, 
@@ -1356,13 +1362,9 @@ class GaussianDFTRun:
             #if 'optgeom' in option.lower():
                 option_dict['opt'] = True
                 job_eachState[0]['opt'] = True
+                optoption = gaussian_optimization(option.partition('=')[2])
                 if '=' in option:
-                    optoption = option.split('=', 1)[1].strip()
-                    if optoption.startswith('(') and optoption.endswith(')'):
-                        optoption = optoption[1:-1]
                     print(f'Use {optoption} for geometry optimization in the ground state.')
-                else:
-                    optoption = ''
             elif 'optconf' in option.lower():
                 option_dict['optconf'] = True
                 if '=' in option:

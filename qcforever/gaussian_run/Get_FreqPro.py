@@ -2,6 +2,13 @@ import re
 import sys
 import numpy as np
 
+
+def analysis_start(lines):
+    """Locate the last harmonic analysis without splitting its mode groups."""
+    return next((i for i in range(len(lines) - 1, -1, -1)
+                 if lines[i].lstrip().startswith('Harmonic frequencies')), 0)
+
+
 def Extract_Freq(lines):
     count = 0
     Freq = []
@@ -9,7 +16,7 @@ def Extract_Freq(lines):
     Raman_int = []
 
     print ("Get information about Frequencies")
-    for line in lines:
+    for line in lines[analysis_start(lines):]:
         if line.find("Frequencies --") >= 0:
             line_Freq = line.split()
             for i in range(2, len(line_Freq)):
@@ -48,6 +55,7 @@ def Extract_Freq(lines):
 
 
 def Extract_vibvec(lines):
+    lines = lines[analysis_start(lines):]
     modes = []
     for i, line in enumerate(lines):
         fields = line.split()

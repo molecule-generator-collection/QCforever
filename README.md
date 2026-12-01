@@ -623,6 +623,19 @@ inherited by `fluor`, `tadf`, or deprotonated-species optimizations. For example
 `"opt=calcall energy fluor=2"` uses `Opt=(CalcAll,MaxCycles=100)` for the ground
 state and the default optimization controls for the second excited state.
 
+Use `opt=(FC=CalcFC, tight)` to combine a ground-state force-constant control
+with tight convergence. The `FC` field is case-insensitive and can appear
+anywhere in the group. Earlier forms such as `opt=CalcFC` and
+`opt=(CalcFC, tight)` are still accepted where supported. In GAMESS, `tight`
+selects QCforever's existing `$STATPT OPTTOL=1.0E-5` setting.
+
+With `opt=CalcAll freq`, Gaussian uses the vibrational analysis printed at the
+end of the optimization without a separate `Freq` step. Use
+`opt=(CalcAll,Raman) freq` to request Raman activities during the optimization
+where supported. If the analysis omits Raman activities, `Raman` is empty and
+Raman reference comparison is skipped.
+ORCA and GAMESS still use a separate frequency stage with `opt=CalcAll freq`.
+
 Use a group to specify the excited-state root and force-constant strategy:
 
 ```python
@@ -658,8 +671,7 @@ for `fluor`, and the same controls for the ground state via `opt=CalcFC`,
 
 ```python
 option = "opt=CalcFC energy fluor=(FC=CalcAll, state=1)"
-# ORCA convergence and Hessian controls can be combined:
-option = "opt=(tight, FC=CalcFC) fluor=(FC=RecalcFC=5, state=2)"
+option = "opt=(FC=CalcFC, tight) fluor=(FC=RecalcFC=5, state=2)"
 ```
 
 | FC | Meaning | ORCA `%geom` | GAMESS `$STATPT` |

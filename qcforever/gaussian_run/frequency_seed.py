@@ -16,7 +16,8 @@ FREQUENCY_KEYS = ('freq', 'IR', 'Raman', 'Ezp', 'Et', 'E_enth', 'E_free', 'Ei', 
 
 
 def frequency_context(parsed, lines):
-    end = next((i for i, line in enumerate(lines) if 'Frequencies --' in line), len(lines))
+    start = Get_FreqPro.analysis_start(lines)
+    end = next((i for i in range(start, len(lines)) if 'Frequencies --' in lines[i]), len(lines))
     header = lines[:end]
     if not any(' orientation:' in line for line in header):
         raise ValueError('Missing orientation in the Gaussian frequency step')
@@ -38,7 +39,9 @@ def _from_log(path):
     for link in reversed(parsed.SplitLinks()[1:]):
         lines = link.splitlines()
         route = parsed.extract_method_text(lines)
-        if not re.search(r'\bfreq\b', route, re.I) or re.search(r'\b(?:td|tda|nac)\b', route, re.I):
+        if re.search(r'\b(?:td|tda|nac)\b', route, re.I):
+            continue
+        if not (re.search(r'\bfreq\b', route, re.I) or parse_log.calcall_frequencies(route, lines)):
             continue
         if not calculation_cache.successful('gaussian', route, link):
             raise ValueError(f'Incomplete Gaussian frequency step: {path}')
@@ -91,7 +94,7 @@ def load(path, name, *, atoms, coordinates, charge, mult, method, solvent_route,
     controls = re.sub(r'^#(?:[pn])?' + re.escape(method.lower()), '', route, count=1)
     controls = re.sub(r'(?:scrf|iop)=?\([^)]*\)|freq(?:=\([^)]*\)|=[a-z]+)?|'
                       r'opt(?:=\([^)]*\)|=[a-z]+)?|geom=allcheck|guess=read|test', '', controls)
-    if controls or not re.search(r'\bfreq\b', context['route'], re.I):
+    if controls or not re.search(r'\b(?:freq|calcall)\b', context['route'], re.I):
         raise ValueError('Gaussian frequency route has incompatible or unverified settings')
     if (context['backend'], context['charge'], context['multiplicity']) != ('gaussian', charge, mult):
         raise ValueError('Gaussian frequency electronic state differs')

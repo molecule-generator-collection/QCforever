@@ -9,10 +9,20 @@ from qcforever.util.quadrupole import COMPONENTS, tensor_from_components
 
 _MOMENT_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[DdEe][+-]?\d+)?"
 _NAC_SUMMARY = re.compile(rf"Cartesian Nonad\. Coup\.\s*:\s*Max\s+({_MOMENT_NUMBER})\s+RMS\s+({_MOMENT_NUMBER})")
+_OPT_CALCALL = re.compile(r'\bOpt\b\s*=?\s*(?:CalcAll\b|\([^)]*\bCalcAll\b[^)]*\))', re.I)
 
 
 def _moment_float(value):
     return float(value.replace("D", "E").replace("d", "e"))
+
+
+def calcall_frequencies(route, lines):
+    """Identify the vibrational analysis following a converged CalcAll optimization."""
+    if not _OPT_CALCALL.search(route):
+        return False
+    stationary = next((i for i in range(len(lines) - 1, -1, -1)
+                       if 'Stationary point found' in lines[i]), None)
+    return stationary is not None and any('Frequencies --' in line for line in lines[stationary + 1:])
 
 
 bohr2cm = 5.2918e-9
@@ -893,6 +903,10 @@ class parse_log:
 
         #print (functional, basis)
         job_index = self.classify_task(method, charge, spinmulti)
+        ground = job_index.get('state_0')
+        if ('freq_line' not in job_index and ground is not None
+                and calcall_frequencies(method[ground], Links_split[ground])):
+            job_index['freq_line'] = ground
 
 ###test...
 #        print(self.Extract_SCFEnergy(Links_split[job_index['gs']]))
