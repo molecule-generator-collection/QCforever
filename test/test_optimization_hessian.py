@@ -12,6 +12,7 @@ from qcforever.orca_run.OrcaRunPack import OrcaDFTRun
 from qcforever.gamess_run.GamessRunPack import GamessDFTRun
 from qcforever.util import calculation_cache as cache, check_resource
 from qcforever.gamess_run import Exe_Gamess
+from qcforever.gamess_run.parse_log import parse_log as parse_gamess_log
 from qcforever.util.calculation_options import gaussian_optimization, ground_optimization
 
 
@@ -205,6 +206,33 @@ def test_gamess_unsupported_tddft_spin_is_rejected(jobs):
     with pytest.raises(ValueError, match='singlet'):
         jobs['gamess'].make_input('OPTIMIZE', 0, 1, 'water.inp', ['H'], [0], [0], [0],
                                   TDDFT=True, target=[1, 3], fc='CalcFC')
+
+
+def test_gamess_excited_hessian_reads_restricted_orbitals_and_final_geometry(jobs):
+    source = Path('water_TDopt.dat')
+    source.write_text(' $DATA\nwater\nC1\nO 8.0 0 0 0\nH 1.0 0 0 1.02\nH 1.0 .92 0 -.24\n $END\n'
+                      ' $VEC\n 1  1 .1 .2\n 2  1 .2 .1\n $END\n')
+    jobs['gamess'].make_input('HESSIAN', 0, 1, 'water_TDopt_freq.inp', TDDFT=True,
+                              target=[2, 1], datfile=source, td_nstates=2)
+    text = Path('water_TDopt_freq.inp').read_text()
+    assert 'SCFTYP=RHF RUNTYP=HESSIAN' in text and 'TDDFT=EXCITE' in text
+    assert 'NSTATE=2 IROOT=2 MULT=1' in text and 'METHOD=SEMINUM NVIB=2' in text
+    assert 'GUESS=MOREAD NORB=2' in text and 'H 1.0 0 0 1.02' in text
+    log = 'EXECUTION OF GAMESS TERMINATED NORMALLY\n'
+    assert cache.successful('gamess', text, log)
+    assert not cache.successful('gamess', text, 'R-TDDFT CALCULATION NOT CONVERGED\n' + log)
+
+
+def test_gamess_td_table_stops_at_selected_state(tmp_path):
+    path = tmp_path / 'fluor.log'
+    path.write_text(' SUMMARY OF TDDFT RESULTS\n\n'
+                    ' STATE             ENERGY     EXCITATION  TRANSITION DIPOLE, A.U.  OSCILLATOR\n'
+                    ' 0 ->             HARTREE          EV         X       Y       Z     STRENGTH\n'
+                    ' 0  A         -112.89    0.000\n'
+                    ' 1  A         -112.75    4.000     0.0000 -0.0000 -0.0000    0.0000\n'
+                    ' SELECTING EXCITED STATE    1 E= -112.75 AS THE STATE OF INTEREST.\n'
+                    ' 2.0309 2.0019 2.0013 2.0011 2.0000 2.0000 2.0000 0.9939 0.9754-0.0013\n')
+    assert parse_gamess_log(path).getTDDFT() == ([310.0], [0.0])
 
 
 @pytest.mark.parametrize('option', ['(FC=none,FC=CalcFC)', '(tight,normal)', 'RCFC', 'RecalcFC=0'])

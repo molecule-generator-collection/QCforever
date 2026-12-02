@@ -23,10 +23,10 @@ def read_dat(datfile):
 #    
 #    return count
 
-def count_orbital(lines):
+def count_orbital(lines, spins=2):
     # $VEC records begin with an I2 orbital number and an I3 row number.
     # Row 1 marks each orbital, even when alpha and beta use the same number.
-    return sum(line[2:5].strip() == '1' for line in lines) / 2
+    return sum(line[2:5].strip() == '1' for line in lines) / spins
 
 
 def getMolBlock(lines, label):

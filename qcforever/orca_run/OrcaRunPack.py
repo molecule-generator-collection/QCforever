@@ -128,6 +128,8 @@ class OrcaDFTRun:
                 spec = parse_excited_optimization(token, 'orca')
                 options[key] = spec['state']
                 options['fluor_fc'] = spec['fc']
+                if spec.get('freq'):
+                    options['fluor_freq'] = True
                 fluor_nac = spec.get('nac', False)
             elif key == 'cden':
                 options[key] = True
@@ -136,6 +138,8 @@ class OrcaDFTRun:
             elif key in ('uv', 'nmr', 'freq'):
                 options[key] = True
                 if separator:
+                    if key == 'uv' and argument.startswith('('):
+                        raise ValueError('Grouped uv options for spin-filtered NAC require Gaussian')
                     paths = argument.split(',')
                     labels = ('IR', 'Raman', 'NMR') if key == 'freq' else (key.upper(),)
                     if not 1 <= len(paths) <= len(labels) or not all(paths):
@@ -286,7 +290,7 @@ class OrcaDFTRun:
             if nac:
                 lines.extend([' NACME true', ' ETF true'])
             lines.append('end')
-        if dipole or polar or freq:
+        if dipole or polar or (freq and not td):
             lines.extend(['%elprop', ' Origin CenterOfMass', ' Dipole true'])
             if dipole:
                 lines.append(' Quadrupole true')
@@ -455,7 +459,8 @@ class OrcaDFTRun:
             total_charge=charge,
             nproc=self.nproc,
             options=options,
-            calculate_hessian='stable' in options or requires_hessian(options.get('opt_fc', ''),
+            calculate_hessian='stable' in options or 'fluor_freq' in options
+                or requires_hessian(options.get('opt_fc', ''),
                                                 options.get('fluor_fc', '')),
         )
         memory_per_core(self.mem, self.nproc)
@@ -653,7 +658,7 @@ class OrcaDFTRun:
                 excited = self._calculate(excited_name, atoms, xyz, charge, mult,
                                           td=True, root=root, optimize='normal',
                                           fc=options.get('fluor_fc', ''), moread=ground_gbw,
-                                          require_gbw='nac' in options)
+                                          require_gbw='nac' in options or 'fluor_freq' in options)
                 ex_atoms, ex_xyz = excited.coordinates()
                 self._write_xyz(excited_name, ex_atoms, ex_xyz, charge, mult)
                 followed = re.findall(r'The IROOT now is\s*:\s*(?:\.{3}\s*)?(\d+)', excited.text, re.I)
@@ -667,6 +672,12 @@ class OrcaDFTRun:
                 output['fluor'] = [[v for _, v, _ in transitions], [v for _, _, v in transitions]]
                 output['fluor_state'] = {'root': root, 'wavelength_nm': selected[1],
                                           'oscillator_strength': selected[2]}
+                if 'fluor_freq' in options:
+                    vibration = self._calculate(excited_name + '_freq', ex_atoms, ex_xyz, charge, mult,
+                                                td=True, root=root, freq=True,
+                                                moread=excited_name + '.gbw', require_moread=True)
+                    output['fluor_freq'] = dict(vibration.frequencies(excited=True), root=root,
+                                                logfile=str(Path(vibration.filename).resolve()))
             if 'nac' in options:
                 if 'fluor' in options:
                     source, nac_atoms, nac_xyz, nac_root = excited_name, ex_atoms, ex_xyz, root

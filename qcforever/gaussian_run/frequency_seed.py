@@ -15,6 +15,13 @@ from . import Get_FreqPro, parse_log
 FREQUENCY_KEYS = ('freq', 'IR', 'Raman', 'Ezp', 'Et', 'E_enth', 'E_free', 'Ei', 'Cv', 'Si', 'freqmode')
 
 
+def frequency_properties(lines):
+    values = Get_FreqPro.Extract_Freq(lines)
+    result = dict(zip(FREQUENCY_KEYS[:-1], values))
+    result['freqmode'] = list(Get_FreqPro.Extract_vibvec(lines))
+    return result
+
+
 def frequency_context(parsed, lines):
     start = Get_FreqPro.analysis_start(lines)
     end = next((i for i in range(start, len(lines)) if 'Frequencies --' in lines[i]), len(lines))
@@ -45,9 +52,7 @@ def _from_log(path):
             continue
         if not calculation_cache.successful('gaussian', route, link):
             raise ValueError(f'Incomplete Gaussian frequency step: {path}')
-        values = Get_FreqPro.Extract_Freq(lines)
-        result = dict(zip(FREQUENCY_KEYS[:-1], values))
-        result['freqmode'] = list(Get_FreqPro.Extract_vibvec(lines))
+        result = frequency_properties(lines)
         result['frequency_context'] = frequency_context(parsed, lines)
         return result
     raise ValueError(f'No ground-state frequency step in {path}')

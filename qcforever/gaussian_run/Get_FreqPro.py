@@ -14,6 +14,7 @@ def Extract_Freq(lines):
     Freq = []
     IR_int = []
     Raman_int = []
+    E_ZP = E_t = E_enth = E_free = Ei = Cv = St = None
 
     print ("Get information about Frequencies")
     for line in lines[analysis_start(lines):]:
@@ -51,7 +52,9 @@ def Extract_Freq(lines):
             St= line_ECvS[3]
             count = 0
 
-    return  Freq, IR_int, Raman_int, E_ZP,  E_t, E_enth, E_free, Ei, Cv, St
+    if any(value is None for value in (E_ZP, E_t, E_enth, E_free, Ei, Cv, St)):
+        raise ValueError('Missing Gaussian vibrational thermochemistry')
+    return Freq, IR_int, Raman_int, E_ZP, E_t, E_enth, E_free, Ei, Cv, St
 
 
 def Extract_vibvec(lines):

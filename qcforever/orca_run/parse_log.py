@@ -238,7 +238,7 @@ class parse_log:
             raise ValueError('Missing electric-dipole absorption transitions')
         return rows
 
-    def frequencies(self):
+    def frequencies(self, *, excited=False):
         block = self._block('VIBRATIONAL FREQUENCIES')
         modes = [(int(m[1]), number(m[2])) for m in re.finditer(
             r'^\s*(\d+):\s*(' + NUMBER + r')\s+cm\*\*-1', block.split('NORMAL MODES')[0], re.M)]
@@ -246,7 +246,13 @@ class parse_log:
             raise ValueError('Missing vibrational frequencies')
         spectra = []
         for title in ('IR SPECTRUM', 'RAMAN SPECTRUM'):
-            section = self._block(title)
+            try:
+                section = self._block(title)
+            except ValueError:
+                if not excited:
+                    raise
+                spectra.append({})
+                continue
             rows = {}
             for line in section.splitlines():
                 match = re.match(r'^\s*(\d+):\s+(' + NUMBER + r')\s+(.+)$', line)
@@ -255,14 +261,14 @@ class parse_log:
                     rows[int(match[1])] = number(values[1 if title == 'IR SPECTRUM' else 0])
                 elif rows:
                     break
-            if not rows:
+            if not rows and not excited:
                 raise ValueError(f'Missing {title} intensities')
             spectra.append(rows)
         indices = [index for index, _ in modes]
         # Keep all 3N modes; ORCA omits translations/rotations in spectrum tables.
-        result = dict(freq=[value for _, value in modes],
-                      IR=[spectra[0].get(i, 0.0) for i in indices],
-                      Raman=[spectra[1].get(i, 0.0) for i in indices])
+        result = dict(freq=[value for _, value in modes])
+        for label, spectrum in zip(('IR', 'Raman'), spectra):
+            result[label] = [spectrum.get(i, 0.0) for i in indices] if spectrum else []
         # The normal-mode table is printed in groups of up to six columns.
         section = self._block('NORMAL MODES').split('IR SPECTRUM')[0]
         displacements = np.full((len(modes), len(modes)), np.nan)

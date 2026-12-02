@@ -137,7 +137,8 @@ class parse_log:
                 if len(sline) > 4: 
                     Wavel.append(1240/float(sline[-5]))
                     OS.append(float(sline[-1]))
-            if (flag == 1 and  re.match(r"\s+\n", ll)):
+            if flag == 1 and (not ll.strip() or 'SELECTING EXCITED STATE' in ll
+                              or 'DONE WITH TD-DFT EXCITATION ENERGIES' in ll):
                 flag = 0
             ii += 1
         

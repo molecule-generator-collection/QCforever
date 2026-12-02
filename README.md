@@ -652,8 +652,9 @@ explicit `fluor`, also requests an S1 optimization with default force-constant
 controls. Use an explicit `fluor=(...)` to control that S1 separately. Explicit
 `fluor` and `tadf` can occur in either order; they are scheduled in S/T order.
 
-Supported fields are `state` and `FC`; names and FC keywords are case-insensitive,
-and spaces or field order inside the group do not matter. `state` defaults to 1.
+`fluor` accepts `state` and `FC` fields and the bare `freq` and `nac` flags.
+`tadf` accepts `state` and `FC`. Names and FC keywords are case-insensitive.
+Spaces and field order inside the group do not matter. `state` defaults to 1.
 `fluor`, `fluor=2`, and `fluor=(state=2)` remain valid. Gaussian's legacy
 `fluor=-1` or `fluor=(state=-1)` selects the brightest computed vertical state
 and automatically requests the UV calculation. This can be combined with FC,
@@ -828,11 +829,41 @@ a console warning; the warning is also recorded in the returned summary.
 For advanced settings, set `job.conformer_config = "conformer.yaml"`;
 see [defaults.yaml](qcforever/conformer_search/defaults.yaml).
 
+### Vibrations at the fluorescence geometry
+
+`fluor=(state=2, FC=CalcFC, freq)` computes harmonic frequencies on the
+selected excited-state surface after the fluorescence optimization converges.
+`fluor_freq` contains `root`, `freq` (cm⁻¹), `freqmode` (X/Y/Z arrays indexed by
+mode and atom), the calculation log path, and spectral intensities when the
+backend produces them. A separate `freq` option requests ground-state
+vibrations and can be combined with `fluor=(..., freq)`. Gaussian and ORCA can
+also combine the bare `freq` and `nac` flags in the same `fluor` group.
+
+Gaussian starts its TD-DFT frequency job from the optimized checkpoint and
+reuses the final `CalcAll` vibrational analysis when it is present. ORCA
+uses `NumFreq`, the root tracked during the optimization, and the optimized
+orbitals. GAMESS uses a numerical Hessian from conventional singlet TD-DFT
+gradients, starting from the optimized geometry and orbitals. With the `freq`
+flag, GAMESS computes roots only through the selected state during the excited
+optimization and Hessian calculation. ORCA and GAMESS write the excited-state
+frequency input and log with a `_TDopt_freq` suffix.
+
 ### Nonadiabatic coupling in Gaussian and ORCA
 
-`nac` runs a separate TD-DFT single point for the first excited state at the
-supplied geometry. With `opt nac` it uses the optimized ground-state geometry.
-With `fluor=2 nac` it uses the optimized fluorescence geometry and root 2.
+In Gaussian, `uv=(nac)` uses the lowest UV root whose reported `⟨S²⟩` is
+within 0.1 of the reference multiplicity's `S(S+1)`. For a ground-state
+optimized geometry use `opt uv=(nac)`. To also compare a reference spectrum,
+use `opt uv=(ref=spectrum.dat, nac)`. The legacy `uv=spectrum.dat` syntax
+requests UV comparison. The NAC step uses the same unrestricted reference
+and reads the TD vectors from the UV checkpoint. `NAC_info` reports the
+chosen root, its `spin_squared` from the NAC calculation, and the reference
+`multiplicity`. If no root passes the spin check, the workflow reports an error.
+When requesting both a UV NAC and a fluorescence NAC, the UV NAC properties
+are under `uv_nac`.
+
+The standalone `nac` runs a separate TD-DFT single point at the supplied
+geometry. For ORCA, `opt nac` uses the optimized ground-state geometry.
+With `fluor=2 nac` both backends use the optimized fluorescence geometry and root 2.
 The grouped form `fluor=(FC=CalcAll, state=2, nac)` also requests NAC at the
 optimized fluorescence geometry and applies `CalcAll` during the optimization.
 

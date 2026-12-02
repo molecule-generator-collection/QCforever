@@ -127,17 +127,19 @@ def successful(backend, text, log):
         from qcforever.orca_run.parse_log import parse_log
         parsed = parse_log.__new__(parse_log)
         parsed.filename, parsed.text = '<reuse candidate>', log
+        td = bool(re.search(r'%tddft\b', text, re.I))
+        frequency = bool(re.search(r'\b(?:NumFreq|Freq)\b', text, re.I))
         try:
             parsed.energy()
-            if re.search(r'\bNumFreq\b|\bFreq\b', text, re.I):
-                parsed.frequencies()
+            if frequency:
+                parsed.frequencies(excited=td)
             if re.search(r'\bPolar\s+(?:true|1)\b', text, re.I):
                 parsed.polar()
             if re.search(r'\bNMR\b', text, re.I):
                 parsed.shielding()
             if re.search(r'\bNACME\s+true\b', text, re.I):
                 parsed.nac()
-            elif re.search(r'%tddft\b', text, re.I):
+            elif td and not frequency:
                 parsed.transitions()
         except (ValueError, IndexError):
             return False
@@ -168,6 +170,9 @@ def successful(backend, text, log):
     if 'EXECUTION OF GAMESS TERMINATED NORMALLY' not in log:
         return False
     if re.search(r'SCF IS UNCONVERGED|VIBRATIONAL ANALYSIS IS NOT VALID|ABNORMALLY', log, re.I):
+        return False
+    if re.search(r'\bTDDFT\s*=\s*EXCITE\b', text, re.I) and re.search(
+            r'TDDFT CALCULATION NOT CONVERGED|FAILED IN TDDFT STEP', log, re.I):
         return False
     if re.search(r'RUNTYP\s*=\s*OPTIMIZE', text, re.I):
         return 'EQUILIBRIUM GEOMETRY LOCATED' in log

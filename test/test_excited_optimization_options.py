@@ -6,7 +6,7 @@ import re
 import pytest
 
 from qcforever.conformer_search.settings import calculation_tokens, parse_conformer_options
-from qcforever.util.calculation_options import parse_excited_optimization, excited_options
+from qcforever.util.calculation_options import parse_excited_optimization, parse_uv, excited_options
 from qcforever.util import calculation_cache, check_resource
 from qcforever.gaussian_run import GaussianRunPack, Exe_Gaussian, chk2fchk
 from qcforever.gaussian_run.parse_log import parse_log
@@ -62,6 +62,28 @@ def test_fluor_group_parses_nac_flag(backend):
     }
 
 
+@pytest.mark.parametrize('backend', ['gaussian', 'orca', 'gamess'])
+def test_fluor_group_parses_frequency_flag(backend):
+    assert parse_excited_optimization('fluor=(FC=calcall, state=2, FREQ)', backend) == {
+        'state': 2, 'fc': 'CalcAll', 'freq': True,
+    }
+
+
+@pytest.mark.parametrize('option', ['fluor=(freq=true)', 'fluor=(freq,freq)', 'tadf=(freq)'])
+def test_bare_frequency_flag_is_specific_to_fluor(option):
+    with pytest.raises(ValueError, match='freq'):
+        parse_excited_optimization(option)
+
+
+@pytest.mark.parametrize('option, expected', [
+    ('uv', ('', False)), ('uv=spectrum.dat', ('spectrum.dat', False)),
+    ('UV=(NAC)', ('', True)), ('uv = (ref=UV Spectrum.dat, NAC)', ('UV Spectrum.dat', True)),
+])
+def test_uv_group_accepts_reference_and_nac(option, expected):
+    token, = calculation_tokens(option)
+    assert parse_uv(token) == expected
+
+
 @pytest.mark.parametrize('token, backend', [
     ('fluor=(nac, nac)', 'gaussian'),
     ('fluor=(nac=true)', 'gaussian'),
@@ -111,10 +133,26 @@ def gaussian_workflow(tmp_path,monkeypatch):
     monkeypatch.setattr(check_resource,'respec_memory',lambda **kwargs:'1GB')
     Path('water.xyz').write_text('3\n0 1\nO 0 0 0\nH 0 0 .96\nH .92 0 -.24\n')
     calls=[]
+    uv_roots, nac_spin = [1, 2, 3], 0.0
     def launch(name,*args):
         route = Path(name+'.com').read_text()
         calls.append((name,route))
-        log = NAC_LOG if ',NAC)' in route else ''
+        log = NAC_LOG if ',NAC' in route else ''
+        if ',NAC,Read)' in route:
+            root = re.search(r'root=(\d+),NAC,Read', route)[1]
+            log += f' Excited State  {root}:  ?Spin  4.0 eV  310.0 nm  f=0.0  <S**2>={nac_spin}\n'
+        if 'TD(' in route and 'Opt=' in route:
+            keywords = route[route.index('#'):].split('\n\n', 1)[0]
+            log += (f' -----\n {keywords}\n -----\n'
+                    ' Optimization completed.\n -- Stationary point found.\n')
+        if 'TD(' in route and ('Freq NoSymm' in route or 'Opt=(CalcAll' in route):
+            log += (' Harmonic frequencies\n Frequencies -- 1250.0\n IR Inten    -- 3.0\n'
+                    ' Atom AN X Y Z\n 1 8 0.3 0.0 0.0\n 2 1 -0.3 0.0 0.0\n 3 1 0.0 0.0 0.0\n'
+                    ' Sum of electronic and zero-point Energies= -74.0\n'
+                    ' Sum of electronic and thermal Energies= -74.0\n'
+                    ' Sum of electronic and thermal Enthalpies= -74.0\n'
+                    ' Sum of electronic and thermal Free Energies= -74.0\n'
+                    ' KCal/Mol\n Total 1.0 2.0 3.0\n')
         Path(name+'.log').write_text(log + 'Normal termination of Gaussian 16\n')
         Path(name+'.chk').write_text(name)
         return 'normal'
@@ -129,14 +167,18 @@ def gaussian_workflow(tmp_path,monkeypatch):
         if 'tadf' in options:
             return {'T_Min':-74.1}
         return {'Energy':[-75.0,0.0], 'uv':[[250,200,150],[.1,.3,.05]],
-                'state_index':[[1,2,3],[]]}
+                'state_index':[uv_roots, []], 'uv_reference': self._uv_reference_path}
     monkeypatch.setattr(GaussianRunPack.GaussianDFTRun,'Extract_values',extract)
-    def run(options):
+    def run(options, *, with_result=False, roots=(1, 2, 3), spin=0.0, multiplicity=1, ok=True):
+        nonlocal uv_roots, nac_spin
+        uv_roots, nac_spin = list(roots), spin
         calls.clear()
         job=GaussianRunPack.GaussianDFTRun('B3LYP','STO-3G',1,options,'water.xyz')
+        if multiplicity != 1:
+            job.SpecSpinMulti, job.SpecTotalCharge = multiplicity, 1
         result=job.run_gaussian()
-        assert result['log']=='normal',result
-        return calls.copy()
+        assert (result['log'] == 'normal') == ok, result
+        return (calls.copy(), result) if with_result else calls.copy()
     return run
 
 
@@ -164,6 +206,22 @@ def test_gaussian_grouped_calcall_reuses_optimization_frequencies(gaussian_workf
     ground, = gaussian_workflow('opt=(FC=calcall, tight) freq')
     assert 'Opt=(CalcAll, tight, MaxCycles=100)' in ground[1]
     assert 'Freq=' not in ground[1]
+
+
+@pytest.mark.parametrize('fc', ['CalcFC', 'CalcAll'])
+def test_gaussian_fluor_frequency_preserves_excited_state(gaussian_workflow, fc):
+    calls, result = gaussian_workflow(f'fluor=(state=2,FC={fc},freq,nac)', with_result=True)
+    inputs = dict(calls)
+    assert 'root=2' in inputs['water_State2_1_0']
+    assert 'root=2' in inputs['water_State2_1_0_nac']
+    if fc == 'CalcFC':
+        route = inputs['water_State2_1_0_freq']
+        assert '%Oldchk=water_State2_1_0.chk' in route
+        assert 'root=2,Read' in route and 'Geom=AllCheck Guess=Read' in route
+    else:
+        assert 'water_State2_1_0_freq' not in inputs
+    assert 'freq' not in result and result['fluor_freq']['freq'] == [1250.0]
+    assert result['fluor_freq']['root'] == 2
 
 
 def test_force_constants_and_roots_are_independent_for_ground_singlet_and_triplet(gaussian_workflow):
@@ -209,15 +267,47 @@ def test_nac_uses_fluor_checkpoint_in_separate_job(gaussian_workflow, options, f
     assert '--Link1--' not in nac[1] and 'Opt=' not in nac[1]
 
 
-@pytest.mark.parametrize('option', ['nac', 'opt nac'])
-def test_nac_without_fluor_uses_ground_checkpoint(gaussian_workflow, option):
-    ground, nac = gaussian_workflow(option)
+def test_nac_without_fluor_uses_ground_checkpoint(gaussian_workflow):
+    ground, nac = gaussian_workflow('nac')
     assert ground[0] == 'water_State0_1_0'
-    assert ('Opt=' in ground[1]) == option.startswith('opt')
+    assert 'Opt=' not in ground[1]
     assert nac[0] == 'water_State0_1_0_nac'
     assert '%Oldchk=water_State0_1_0.chk' in nac[1]
     assert 'Geom=AllCheck Guess=Read' in nac[1]
     assert 'TD(NStates=20,Singlet,root=1,NAC)' in nac[1]
+
+
+def test_opt_nac_points_to_uv_group(gaussian_workflow):
+    with pytest.raises(ValueError, match=r'opt uv=\(nac\)'):
+        gaussian_workflow('opt nac')
+
+
+def test_uv_nac_uses_spin_selected_root_and_retains_reference(gaussian_workflow):
+    calls, result = gaussian_workflow('opt uv=(nac, ref=uv spectrum.dat)', with_result=True,
+                                      roots=[2, 4], spin=.75, multiplicity=2)
+    ground, nac = calls
+    assert 'Opt=' in ground[1] and 'TD(NStates=20,root=1)' in ground[1]
+    assert '#ub3lyp' in nac[1] and 'TD(NStates=20,root=2,NAC,Read)' in nac[1]
+    assert '%Oldchk=water_State0_2_1.chk' in nac[1]
+    assert result['NAC_info'] == {'root': 2, 'spin_squared': .75, 'multiplicity': 2}
+    assert result['uv_reference'] == str(Path('uv spectrum.dat').resolve())
+    assert result['NAC_vector'][0] == [-.3, 0., .1]
+
+
+@pytest.mark.parametrize('roots, spin, launched', [([], .75, False), ([2], 3.75, True)])
+def test_uv_nac_rejects_missing_or_wrong_spin_root(gaussian_workflow, roots, spin, launched):
+    calls, result = gaussian_workflow('opt uv=(nac)', with_result=True, roots=roots, spin=spin,
+                                      multiplicity=2, ok=False)
+    assert len(calls) == 1 + launched
+    assert 'NAC_vector' not in result and 'NAC_error' in result
+
+
+def test_uv_and_fluorescence_nac_keep_separate_results(gaussian_workflow):
+    calls, result = gaussian_workflow('uv=(nac) fluor=(state=2,nac)', with_result=True)
+    assert [name for name, _ in calls] == [
+        'water_State0_1_0', 'water_State0_1_0_nac', 'water_State2_1_0', 'water_State2_1_0_nac',
+    ]
+    assert result['uv_nac']['NAC_info']['root'] == 1 and len(result['NAC_vector']) == 3
 
 
 @pytest.fixture

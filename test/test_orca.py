@@ -196,7 +196,7 @@ def test_nac_uses_source_geometry_and_orbitals(job, launcher, options, source, r
 
 
 def test_nac_uses_root_tracked_during_fluorescence_optimization(job, launcher, monkeypatch):
-    job.value = 'fluor=(state=2, nac)'
+    job.value = 'freq fluor=(state=2, nac, freq)'
     launch = Exe_Orca.exe_Orca
 
     def follow_root(name, *args):
@@ -205,6 +205,9 @@ def test_nac_uses_root_tracked_during_fluorescence_optimization(job, launcher, m
             log = Path(f'{name}.log')
             log.write_text(log.read_text() + '\nThe IROOT now is:             ... 2\n'
                            'The IROOT now is:             ... 1\n')
+        if name.endswith('_TDopt_freq'):
+            log = Path(f'{name}.log')
+            log.write_text(log.read_text().replace('RAMAN SPECTRUM', 'SKIPPED RAMAN'))
         return status
 
     monkeypatch.setattr(Exe_Orca, 'exe_Orca', follow_root)
@@ -214,6 +217,12 @@ def test_nac_uses_root_tracked_during_fluorescence_optimization(job, launcher, m
     inputs = dict(launcher)
     assert 'IRoot 2' in inputs['water_TDopt']
     assert 'IRoot 1' in inputs['water_TDopt_nac']
+    excited_freq = inputs['water_TDopt_freq']
+    assert 'IRoot 1' in excited_freq and 'NumFreq' in excited_freq
+    assert '%moinp "water_TDopt.gbw"' in excited_freq
+    assert 'IRoot' not in inputs['water_freq']
+    assert result['fluor_freq']['root'] == 1 and result['fluor_freq']['Raman'] == []
+    assert len(result['Raman']) == len(result['freq']) == 9
 
 
 def test_incomplete_nac_is_retried(job, launcher, monkeypatch):

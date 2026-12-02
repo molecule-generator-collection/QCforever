@@ -16,6 +16,10 @@ def _moment_float(value):
     return float(value.replace("D", "E").replace("d", "e"))
 
 
+def same_spin(ideal, observed):
+    return abs(observed - ideal) <= 0.1
+
+
 def calcall_frequencies(route, lines):
     """Identify the vibrational analysis following a converged CalcAll optimization."""
     if not _OPT_CALCALL.search(route):
@@ -354,7 +358,7 @@ class parse_log:
 
         return charge, spinmulti
 
-    def classify_SpinStates(self, Ideal_SS, SS, WaveLength, OS, CD_L, CD_OS, mu, mm, theta, g):
+    def classify_SpinStates(self, Ideal_SS, SS, WaveLength, OS, CD_L, CD_OS, mu, mm, theta, g, roots=None):
         State_allowed = []
         State_forbidden = []
         WL_allowed = []
@@ -373,9 +377,9 @@ class parse_log:
         theta_forbidden = []
         g_allowed = []
         g_forbidden = []
-        for i in range(len(SS)):
-            if abs(SS[i]-Ideal_SS) <= 0.1:
-                State_allowed.append(i+1)
+        for i, root in enumerate(roots if roots is not None else range(1, len(SS) + 1)):
+            if same_spin(Ideal_SS, SS[i]):
+                State_allowed.append(root)
                 WL_allowed.append(WaveLength[i])                   
                 OS_allowed.append(OS[i])
                 CD_L_allowed.append(CD_L[i])
@@ -385,7 +389,7 @@ class parse_log:
                 theta_allowed.append(theta[i])
                 g_allowed.append(g[i])
             else:
-                State_forbidden.append(i+1)
+                State_forbidden.append(root)
                 WL_forbidden.append(WaveLength[i])                   
                 OS_forbidden.append(OS[i])
                 CD_L_forbidden.append(CD_L[i])
@@ -398,6 +402,19 @@ class parse_log:
         return State_allowed, State_forbidden, WL_allowed, WL_forbidden, OS_allowed, OS_forbidden, \
                 CD_L_allowed, CD_L_forbidden, CD_OS_allowed, CD_OS_forbidden, \
                 mu_allowed, mu_forbidden, mm_allowed, mm_forbidden, theta_allowed, theta_forbidden, g_allowed, g_forbidden
+
+    def excited_state_spin(self, root):
+        """Read the selected TD root's spin from the last excitation table."""
+        spin = None
+        pattern = re.compile(rf'^\s*Excited State\s+{root}:.*?<S\*\*2>\s*=\s*({_MOMENT_NUMBER})')
+        for line in self.lines:
+            if 'Excitation energies and oscillator strengths:' in line:
+                spin = None
+            if match := pattern.search(line):
+                spin = _moment_float(match[1])
+        if spin is None:
+            raise ValueError(f'Missing Gaussian spin expectation value for TD root {root}')
+        return spin
 
     def extract_transtion_EMmoment(self, lines):
         text = '\n'.join(lines)
@@ -522,6 +539,7 @@ class parse_log:
         WaveLength = []
         V_OS = []
         SS = []
+        roots = []
         _, Ideal_SS = self.Estimate_SpinDiff(lines)
         
         print ("Get information about excited state")
@@ -536,8 +554,10 @@ class parse_log:
                  WaveLength = []
                  V_OS = []
                  SS = []
+                 roots = []
             if line.find("Excited State  ") >=0:
                  line_StateInfo = line.split()
+                 roots.append(int(line_StateInfo[2].rstrip(':')))
                  WaveLength.append(float(line_StateInfo[6]))
                  OS_info = line_StateInfo[8].split('=')
                  V_OS.append(float(OS_info[1]))
@@ -551,7 +571,7 @@ class parse_log:
         State_allowed, State_forbidden, WL_allowed, WL_forbidden, OS_allowed, OS_forbidden, \
                 CD_L_allowed, CD_L_forbidden, CD_OS_allowed, CD_OS_forbidden, \
                 mu_allowed, mu_forbidden, mm_allowed, mm_forbidden,  theta_allowed, theta_forbidden, g_allowed, g_forbidden \
-                = self.classify_SpinStates(Ideal_SS, SS, WaveLength, V_OS, CD_length, CD_OS, mu, mm, theta, g)
+                = self.classify_SpinStates(Ideal_SS, SS, WaveLength, V_OS, CD_length, CD_OS, mu, mm, theta, g, roots)
 
 
         return Found, Egrd, Eext, State_allowed, State_forbidden, WL_allowed, WL_forbidden, OS_allowed, OS_forbidden, \

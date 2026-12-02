@@ -22,7 +22,7 @@ def split_options(text):
             position += 1
             continue
         start = position
-        group = re.match(r'(fluor|tadf|opt|cden|dipole)\s*=\s*\(', text[start:], re.I)
+        group = re.match(r'(fluor|tadf|opt|cden|dipole|uv)\s*=\s*\(', text[start:], re.I)
         if group:
             opening = start + group.end() - 1
             position, depth = opening + 1, 1
@@ -37,6 +37,25 @@ def split_options(text):
                 position += 1
             result.append(text[start:position])
     return result
+
+
+def parse_uv(token):
+    """Read the UV reference spectrum and optional ground-geometry NAC flag."""
+    _, equal, argument = token.partition('=')
+    if not equal:
+        return '', False
+    if not argument.startswith('('):
+        return argument, False
+    if not argument.endswith(')'):
+        raise ValueError('Use uv=(nac) or uv=(ref=PATH, nac)')
+    fields = {}
+    for item in argument[1:-1].split(','):
+        key, sep, value = (part.strip() for part in item.partition('='))
+        key = key.lower()
+        if key in fields or not ((key == 'nac' and not sep) or (key == 'ref' and sep and value)):
+            raise ValueError('Use uv=(nac) or uv=(ref=PATH, nac)')
+        fields[key] = value
+    return fields.get('ref', ''), 'nac' in fields
 
 
 def cden_fukui(token):
@@ -86,7 +105,7 @@ def _force_constants(value, backend, option):
 
 
 def parse_excited_optimization(token, backend='gaussian'):
-    """Read per-state optimization controls and the optional fluorescence NAC flag."""
+    """Read per-state optimization controls and optional fluorescence properties."""
     key, separator, argument = token.partition('=')
     key = key.strip().lower()
     if key not in ('fluor', 'tadf'):
@@ -105,10 +124,14 @@ def parse_excited_optimization(token, backend='gaussian'):
                     if equal or key != 'fluor' or backend not in ('gaussian', 'orca'):
                         raise ValueError('Use bare nac in fluor=(...) with Gaussian or ORCA')
                     values['nac'] = True
+                elif field == 'freq':
+                    if equal or key != 'fluor':
+                        raise ValueError('Use bare freq in fluor=(...)')
+                    values['freq'] = True
                 elif equal and value and field in ('fc', 'state'):
                     values[field] = value
                 else:
-                    raise ValueError(f'Use {key}=(FC=CalcFC, state=1); supported fields are FC and state')
+                    raise ValueError(f'Invalid field in {key}=(...): {item.strip()}')
         else:
             values['state'] = argument
     state_text = values.get('state', '1')
@@ -120,8 +143,9 @@ def parse_excited_optimization(token, backend='gaussian'):
         raise ValueError(f'{key} state must be positive' + (' or -1 (brightest state)' if allow_auto else ''))
     fc = _force_constants(values.get('fc', 'default'), backend, key)
     spec = {'state': state, 'fc': fc}
-    if 'nac' in values:
-        spec['nac'] = True
+    for flag in ('nac', 'freq'):
+        if flag in values:
+            spec[flag] = True
     return spec
 
 

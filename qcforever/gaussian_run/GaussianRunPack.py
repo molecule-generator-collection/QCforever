@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from qcforever import gaussian_run
 from qcforever.util import calculation_cache, ktlc_reuse
 from qcforever.util.calculation_options import (
-    cden_fukui, excited_options, gaussian_optimization, parse_excited_dipole, requires_hessian,
+    cden_fukui, excited_options, gaussian_optimization, parse_excited_dipole, parse_uv, requires_hessian,
 )
 from qcforever.util.fukui import condensed_fukui
 from qcforever.util.imaginary_modes import NO_STABLE_MINIMUM, StationaryPoint, follow_imaginary_modes
@@ -246,27 +246,15 @@ class GaussianDFTRun:
             if 'freq_line' not in job_index:
                 raise ValueError(f'No completed Gaussian vibrational analysis in {infilename}')
             freq_lines = Links_split[job_index['freq_line']]
-            Freq, IR, Raman, E_zp,  E_t, E_enth, E_free, Ei, Cv, St = gaussian_run.Get_FreqPro.Extract_Freq(freq_lines) 
-            VibX, VibY, VibZ = gaussian_run.Get_FreqPro.Extract_vibvec(freq_lines) 
-            output["freq"] = Freq 
-            output["IR"] = IR
-            output["Raman"] = Raman
-            output["Ezp"] = E_zp
-            output["Et"] = E_t
-            output["E_enth"] = E_enth
-            output["E_free"] = E_free
-            output["Ei"] = Ei
-            output["Cv"] = Cv
-            output["Si"] = St
-            output["freqmode"] = [VibX, VibY, VibZ]
+            output.update(frequency_seed.frequency_properties(freq_lines))
             if getattr(self, 'pklsave', False) and any(' orientation:' in line for line in freq_lines):
                 output['frequency_context'] = frequency_seed.frequency_context(parse_log, freq_lines)
-            for spectrum_type, intensities in (("IR", IR), ("Raman", Raman)):
+            for spectrum_type in ('IR', 'Raman'):
                 reference_path = self.ref_spectrum_paths.get(spectrum_type)
-                if reference_path and (spectrum_type != 'Raman' or Raman):
+                if reference_path and (spectrum_type != 'Raman' or output['Raman']):
                     output.setdefault("Spectrum_similarity", {})[spectrum_type] = (
                         Spectrum_similarity.compare_with_file(
-                            reference_path, Freq, intensities, spectrum_type
+                            reference_path, output['freq'], output[spectrum_type], spectrum_type
                         )
                     )
         
@@ -373,10 +361,11 @@ class GaussianDFTRun:
             output["CD_mm"] = [mm_allowed, mm_forbidden]
             output["CD_theta"] = [theta_allowed, theta_forbidden]
             output["CD_g"] = [g_allowed, g_forbidden]
-            if self.ref_uv_path != '':
+            reference = getattr(self, '_uv_reference_path', self.ref_uv_path)
+            if reference and WL_allowed and any(OS_allowed):
                 ref_uv = {}
-                print(f"Read the reference spectrum...{self.ref_uv_path}")
-                ref_uv["uv"] = UV_similarity.read_data(self.ref_uv_path)
+                print(f"Read the reference spectrum...{reference}")
+                ref_uv["uv"] = UV_similarity.read_data(reference)
                 S, D, Wasser= UV_similarity.smililarity_dissimilarity(ref_uv["uv"][0], ref_uv["uv"][1], output["uv"][0], output["uv"][1])
                 output["Similarity/Dissimilarity"] = [S, D]
                 output["Wasserstein_distance"] = [Wasser]
@@ -441,7 +430,7 @@ class GaussianDFTRun:
         Mol_atom=[], X=[], Y=[], Z=[], geom_spec=False,
         TDDFT=False, TDstate=None, target=1, nac=False,
         readchk=None, oldchk=None, newchk=None, solvent=None, mode_scan=False, dipole_density=None,
-        precise_geometry=False):
+        precise_geometry=False, td_read=False):
 
         #Section for system control 
         line_system = ''
@@ -490,6 +479,8 @@ class GaussianDFTRun:
                 td_options = f'NStates={NState},{TDstate},root={target}'
             if nac:
                 td_options += ',NAC'
+            if td_read or (run_type == 'freq' and oldchk):
+                td_options += ',Read'
             if dipole_density == 'Current' and solvent not in (None, '0'):
                 td_options += ',EqSolv'
             line_method += f'TD({td_options})\n'
@@ -570,7 +561,7 @@ class GaussianDFTRun:
                 input_s += 'polar CPHF=Static\n'
             
             if run_type == 'freq':
-                input_s += 'Freq=(Raman)\n' 
+                input_s += 'Freq NoSymm\n' if TDDFT else 'Freq=(Raman)\n'
             
             if run_type == 'nmr':
                 input_s += 'NMR\n'
@@ -841,14 +832,18 @@ class GaussianDFTRun:
                                 readchk='all', solvent=self.solvent) 
 
     def _run_nac(self, checkpoint, charge, multiplicity, target, state_indices, output, index,
-                 *, override_electronic_state=False):
+                 *, override_electronic_state=False, uv_roots=None):
         name = f'{Path(checkpoint).stem}_nac'
         logfile = Path(name + '.log').resolve()
         status = 'error'
         try:
             if not Path(checkpoint).is_file():
                 raise ValueError(f'The source checkpoint {checkpoint} is missing')
-            if target:
+            if uv_roots is not None:
+                if not uv_roots:
+                    raise ValueError('The UV calculation found no excited root with the reference spin multiplicity')
+                scf, td_state, target = 'open', None, int(uv_roots[0])
+            elif target:
                 scf, multiplicity, td_state, target = self._excited_state_parameters(
                     target, multiplicity, state_indices)
             elif multiplicity == 1:
@@ -860,14 +855,23 @@ class GaussianDFTRun:
                 TDstate=td_state, target=target, nac=True, Newinput=True,
                 readchk='geomguess' if override_electronic_state else 'all',
                 oldchk=checkpoint, newchk=name + '.chk', solvent=self.solvent,
+                td_read=uv_roots is not None,
             )
             status = gaussian_run.Exe_Gaussian.exe_Gaussian(name, self.timexe) or 'abnormal'
             if status != 'normal':
                 raise ValueError(f'Gaussian calculation ended with {status}')
+            if uv_roots is not None:
+                parsed = gaussian_run.parse_log.parse_log(logfile)
+                spin = parsed.excited_state_spin(target)
+                ideal = (multiplicity ** 2 - 1) / 4
+                if not gaussian_run.parse_log.same_spin(ideal, spin):
+                    raise ValueError(f'TD root {target} has <S**2>={spin:g}; expected {ideal:g} for multiplicity {multiplicity}')
             result = self.Extract_values(name, {'nac': True}, [], [])
             output.update(result)
             if 'NAC_vector' not in result:
                 raise ValueError(result.get('NAC_error', 'The Gaussian Cartesian NAC vector is missing.'))
+            if uv_roots is not None:
+                output['NAC_info'] = {'root': target, 'spin_squared': spin, 'multiplicity': int(multiplicity)}
             output[f'log_{index}'] = 'normal'
         except job_timeout.QCforeverTimeoutError:
             raise
@@ -878,6 +882,30 @@ class GaussianDFTRun:
             output.setdefault('failed_job', name)
             output.setdefault('logfile', str(logfile))
 
+
+    def _run_fluor_frequency(self, name, checkpoint, charge, mult, target, state_indices):
+        scf, mult, td_state, root = self._excited_state_parameters(target, mult, state_indices)
+        optimized = gaussian_run.parse_log.parse_log(name + '.log')
+        route = optimized.extract_method_text([line.rstrip('\n') for line in optimized.lines])
+        if gaussian_run.parse_log.calcall_frequencies(route, optimized.lines):
+            vibration = optimized
+        else:
+            name += '_freq'
+            if not Path(checkpoint).is_file():
+                raise ValueError(f'Missing optimized fluorescence checkpoint: {checkpoint}')
+            self.make_input(name, charge, mult, scf=scf, Newinput=True, run_type='freq',
+                            TDDFT=True, TDstate=td_state, target=root, readchk='all',
+                            oldchk=checkpoint, newchk=name + '.chk', solvent=self.solvent)
+            status = gaussian_run.Exe_Gaussian.exe_Gaussian(name, self.timexe, self.error)
+            if status == 'timeout':
+                raise job_timeout.QCforeverTimeoutError(f'Gaussian timed out: {name}.log')
+            if status != 'normal':
+                raise ValueError(f'Gaussian fluorescence frequency job ended with {status}: {name}.log')
+            vibration = gaussian_run.parse_log.parse_log(name + '.log')
+        result = frequency_seed.frequency_properties(vibration.lines)
+        if not result['freq'] or len(result['freq']) != len(result['freqmode'][0]):
+            raise ValueError(f'Incomplete Gaussian fluorescence frequency results: {name}.log')
+        return dict(result, root=int(root), logfile=str(Path(name + '.log').resolve()))
 
     def _run_excited_dipole(self, job, state, geometry, source, charge, coordinates, checkpoint, output, first_index):
         """Compute both permanent dipoles at one geometry in separate cacheable jobs."""
@@ -1275,8 +1303,15 @@ class GaussianDFTRun:
         option_line = self.value    
         from qcforever.conformer_search.settings import calculation_tokens
         options, excited_specs = excited_options(calculation_tokens(option_line), 'gaussian')
-        run_nac = (excited_specs.get('fluor', {}).get('nac', False)
-                   or any(option.lower() == 'nac' for option in options))
+        uv_specs = [parse_uv(option) for option in options if option.partition('=')[0].lower() == 'uv']
+        uv_nac = any(nac for _, nac in uv_specs)
+        uv_reference = next((path for path, _ in reversed(uv_specs) if path), self.ref_uv_path)
+        self._uv_reference_path = str(Path(uv_reference).expanduser().resolve()) if uv_reference else ''
+        bare_nac = any(option.lower() == 'nac' for option in options)
+        if bare_nac and 'fluor' not in excited_specs and (uv_nac or any(
+                option.partition('=')[0].lower() == 'opt' for option in options)):
+            raise ValueError('Use opt uv=(nac) for Gaussian NAC at the ground-state optimized geometry')
+        run_nac = bare_nac or excited_specs.get('fluor', {}).get('nac', False)
         options = [option for option in options if option.lower() != 'nac']
         dipole_tokens = [option for option in options if option.lower().startswith('dipole=')]
         if len(dipole_tokens) > 1:
@@ -1311,7 +1346,7 @@ class GaussianDFTRun:
             atm, X, Y, Z, TotalCharge, SpinMulti = read_mol_file.read_xyz(infilename)
         elif JobNameSuffix == ".chk":
             ReadFrom = 'chk'
-            if dipole_spec or run_nac:
+            if dipole_spec or run_nac or uv_nac:
                 with TemporaryDirectory() as folder:
                     formatted = Path(folder) / 'input.fchk'
                     job_timeout.run(['formchk', infilename, str(formatted)], check=True)
@@ -1410,12 +1445,9 @@ class GaussianDFTRun:
                     self.ref_spectrum_paths["NMR"] = str(
                         Path(reference_path).expanduser().resolve()
                     )
-            elif 'uv' in option.lower():
+            elif option.partition('=')[0].lower() == 'uv':
                 option_dict['uv'] = True
                 job_eachState[0]['uv'] = True
-                if '=' in option:
-                    ref_spectrum = option.split('=')
-                    self.ref_uv_path = ref_spectrum[-1]
             elif option.lower() == 'energy':
                 option_dict['energy'] = True
                 job_eachState[0]['energy'] = True
@@ -1517,8 +1549,8 @@ class GaussianDFTRun:
             total_charge=TotalCharge,
             nproc=self.nproc,
             options=option_dict.keys(),
-            calculate_hessian='stable' in option_dict or requires_hessian(
-                optoption, *(spec['fc'] for spec in excited_specs.values())),
+            calculate_hessian=('stable' in option_dict or excited_specs.get('fluor', {}).get('freq', False)
+                               or requires_hessian(optoption, *(spec['fc'] for spec in excited_specs.values()))),
         )
 
         # Make work directory and move to the directory
@@ -1695,6 +1727,8 @@ class GaussianDFTRun:
 
             Jobchk = JobNameState  + '.chk' 
             is_nac_source = run_nac and ('fluor' in job_thisstate or (i == 0 and nac_at_ground_geometry))
+            uv_nac_source = uv_nac and i == 0
+            fluor_frequency = 'fluor' in job_thisstate and excited_specs.get('fluor', {}).get('freq', False)
 
             if ReadFrom == 'chk' and i == 0:
                 inchkfile = JobName + '.chk'
@@ -1822,7 +1856,8 @@ class GaussianDFTRun:
             # When the scf is performed, the obtained wavefunction is saved to chk file.
             # But for 'symm' and 'volume' that information is emply except for when the input is chk or fchk files.
             if scf_need or ReadFrom=='chk':
-                if dipole_spec and dipole_spec[1] == 'fluor' and 'fluor' in job_thisstate:
+                fluor_dipole = dipole_spec and dipole_spec[1] == 'fluor' and 'fluor' in job_thisstate
+                if fluor_frequency or fluor_dipole:
                     with Path(JobNameState + '.log').open(errors='replace') as stream:
                         optimized = any('Optimization completed.' in line for line in stream)
                     if not optimized:
@@ -1831,10 +1866,13 @@ class GaussianDFTRun:
                                               'failed_job': JobNameState,
                                               'logfile': str(Path(JobNameState + '.log').resolve())})
                         break
-                    fluor_checkpoint = Jobchk
+                    if fluor_dipole:
+                        fluor_checkpoint = Jobchk
                 if is_nac_source:
                     nac_source = (Jobchk, TotalCharge, SpinMulti, targetstate, TDstate_info)
                 kept_checkpoint = fluor_checkpoint or (nac_source[0] if nac_source else None)
+                if fluor_frequency or uv_nac_source:
+                    kept_checkpoint = Jobchk
                 if preserve_checkpoints:
                     gaussian_run.chk2fchk.Get_chklist(0)
                 elif kept_checkpoint is None:
@@ -1866,6 +1904,35 @@ class GaussianDFTRun:
                     f"{type(e).__name__}: {e}"
                 )
                 break
+
+            if uv_nac_source:
+                nac_result = {}
+                uv_roots = output_prop['state_index'][0]
+                self._run_nac(Jobchk, TotalCharge, SpinMulti, 0, [], nac_result, i, uv_roots=uv_roots)
+                if run_nac:
+                    output_dic[i]['uv_nac'] = {key: value for key, value in nac_result.items()
+                                               if key.startswith('NAC')}
+                    output_dic[i].update({key: value for key, value in nac_result.items()
+                                          if not key.startswith('NAC')})
+                else:
+                    output_dic[i].update(nac_result)
+                if nac_result.get(f'log_{i}') != 'normal':
+                    break
+                if not preserve_checkpoints and Path(Jobchk).with_suffix('.fchk').is_file():
+                    Path(Jobchk).unlink(missing_ok=True)
+
+            if fluor_frequency:
+                try:
+                    output_dic[i]['fluor_freq'] = self._run_fluor_frequency(
+                        JobNameState, Jobchk, TotalCharge, SpinMulti, targetstate, TDstate_info)
+                except job_timeout.QCforeverTimeoutError:
+                    raise
+                except (OSError, ValueError, IndexError) as exc:
+                    output_dic[i].update({f'log_{i}': 'error', f'error_{i}': str(exc)})
+                    break
+                if (not preserve_checkpoints and not is_nac_source and fluor_checkpoint != Jobchk
+                        and Path(Jobchk).with_suffix('.fchk').is_file()):
+                    Path(Jobchk).unlink(missing_ok=True)
 
             # for pka computation
             if 'pka' in job_thisstate:
