@@ -652,7 +652,7 @@ explicit `fluor`, also requests an S1 optimization with default force-constant
 controls. Use an explicit `fluor=(...)` to control that S1 separately. Explicit
 `fluor` and `tadf` can occur in either order; they are scheduled in S/T order.
 
-`fluor` accepts `state` and `FC` fields and the bare `freq` and `nac` flags.
+`fluor` accepts `state` and `FC` fields and the bare `freq`, `stable`, and `nac` flags.
 `tadf` accepts `state` and `FC`. Names and FC keywords are case-insensitive.
 Spaces and field order inside the group do not matter. `state` defaults to 1.
 `fluor`, `fluor=2`, and `fluor=(state=2)` remain valid. Gaussian's legacy
@@ -847,6 +847,20 @@ gradients, starting from the optimized geometry and orbitals. With the `freq`
 flag, GAMESS computes roots only through the selected state during the excited
 optimization and Hessian calculation. ORCA and GAMESS write the excited-state
 frequency input and log with a `_TDopt_freq` suffix.
+
+`fluor=(state=2, stable)` includes the excited-state vibrational analysis and
+uses the same displaced-geometry search as ground-state `stable`. Each scan
+uses the total energy of the target TD-DFT state. The trial optimizations use
+the selected single-point orbitals. ORCA carries forward the tracked root.
+Gaussian reads the TD vectors and uses the selected root index. GAMESS uses
+the selected singlet root index. Root crossings can change the electronic
+character of a fixed root in Gaussian and GAMESS.
+
+`fluor_stable` reports whether the search found a structure without imaginary
+frequencies. `fluor_freq` gives the vibrational analysis. With a verified
+minimum, the fluorescence results and any requested NAC use the selected
+geometry. If the search fails, the workflow returns `fluor_stable=False` and
+stops before subsequent properties of that geometry.
 
 ### Nonadiabatic coupling in Gaussian and ORCA
 

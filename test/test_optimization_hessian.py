@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import os
 
+import numpy as np
 import pytest
 
 from qcforever.gaussian_run.GaussianRunPack import GaussianDFTRun
@@ -233,6 +234,36 @@ def test_gamess_td_table_stops_at_selected_state(tmp_path):
                     ' SELECTING EXCITED STATE    1 E= -112.75 AS THE STATE OF INTEREST.\n'
                     ' 2.0309 2.0019 2.0013 2.0011 2.0000 2.0000 2.0000 0.9939 0.9754-0.0013\n')
     assert parse_gamess_log(path).getTDDFT() == ([310.0], [0.0])
+
+
+def test_gamess_fluor_stable_uses_excited_energies_and_restricted_seeds(jobs, monkeypatch):
+    job = jobs['gamess']
+    dat = ' $VEC\n 1  1 .1 .2\n 2  1 .2 .1\n $END\n'
+    termination = 'EXECUTION OF GAMESS TERMINATED NORMALLY\n'
+    Path('excited.dat').write_text(dat)
+    Path('excited.log').write_text(' SELECTING EXCITED STATE 2 E= -74.0\n' + termination)
+    inputs = {}
+
+    def launch(name, *args):
+        inputs[name] = Path(name + '.inp').read_text()
+        energy = -74.1 if name.endswith('_minus') else -74.0
+        Path(name + '.log').write_text(
+            f' SELECTING EXCITED STATE 2 E= {energy}\n EQUILIBRIUM GEOMETRY LOCATED\n' + termination)
+        Path(name + '.dat').write_text(dat)
+
+    def vibration(name, count, charge, mult, root):
+        return dict(root=root, freq=[-150. if name == 'excited' else 150.],
+                    freqmode=[[[-1, 1]], [[0, 0]], [[0, 0]]], logfile=name + '.log')
+
+    monkeypatch.setattr(Exe_Gamess, 'exe_Gamess', launch)
+    monkeypatch.setattr(job, '_fluor_frequency', vibration)
+    monkeypatch.setattr(parse_gamess_log, 'hessian_coordinates',
+                        lambda *_: (['H', 'H'], np.array([[0., 0., 0.], [1., 0., 0.]])))
+    selected = job._stable_fluor('excited', ['H', 'H'], 0, 1, 2)
+    assert selected.name == 'excited_stable_1_minus' and selected.minimum_frequency == 150.
+    assert 'RUNTYP=GRADIENT' in inputs['excited_stable_1_sp_reference']
+    for route in inputs.values():
+        assert 'SCFTYP=RHF' in route and 'NSTATE=2 IROOT=2' in route and 'MOREAD NORB=2' in route
 
 
 @pytest.mark.parametrize('option', ['(FC=none,FC=CalcFC)', '(tight,normal)', 'RCFC', 'RecalcFC=0'])

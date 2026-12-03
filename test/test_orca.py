@@ -225,6 +225,33 @@ def test_nac_uses_root_tracked_during_fluorescence_optimization(job, launcher, m
     assert len(result['Raman']) == len(result['freq']) == 9
 
 
+def test_fluor_stable_scans_excited_root_and_uses_selected_geometry(job, launcher, monkeypatch):
+    job.value = 'fluor=(state=2, stable, nac)'
+    launch = Exe_Orca.exe_Orca
+
+    def model(name, *args):
+        result = launch(name, *args)
+        log = Path(name + '.log')
+        if name == 'water_TDopt_freq':
+            log.write_text(re.sub(r'(?m)^( +6: +)([0-9.]+)( cm\*\*-1)', r'\g<1>-\2\3', log.read_text()))
+        if '_sp_' in name and name.endswith('_minus'):
+            log.write_text(log.read_text() + '\nFINAL SINGLE POINT ENERGY -76.0\n')
+        if name == 'water_TDopt_stable_1_minus':
+            log.write_text(log.read_text() + '\nThe IROOT now is: ... 1\n')
+        return result
+
+    monkeypatch.setattr(Exe_Orca, 'exe_Orca', model)
+    result = job.run_orca()
+    assert result['log'] == 'normal', result
+    assert result['fluor_stable'] and result['fluor_freq']['root'] == 1
+    inputs = dict(launcher)
+    assert 'EnGrad' in inputs['water_TDopt_stable_1_sp_reference']
+    assert 'IRoot 2' in inputs['water_TDopt_stable_1_sp_1_minus']
+    assert '%moinp "water_TDopt_stable_1_sp_1_minus.gbw"' in inputs['water_TDopt_stable_1_minus']
+    assert 'IRoot 1' in inputs['water_TDopt_stable_1_minus_nac']
+    assert '%moinp "water_TDopt_stable_1_minus.gbw"' in inputs['water_Emission']
+
+
 def test_incomplete_nac_is_retried(job, launcher, monkeypatch):
     job.value = 'nac'
     launch = Exe_Orca.exe_Orca

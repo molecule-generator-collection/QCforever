@@ -124,10 +124,10 @@ def parse_excited_optimization(token, backend='gaussian'):
                     if equal or key != 'fluor' or backend not in ('gaussian', 'orca'):
                         raise ValueError('Use bare nac in fluor=(...) with Gaussian or ORCA')
                     values['nac'] = True
-                elif field == 'freq':
+                elif field in ('freq', 'stable'):
                     if equal or key != 'fluor':
-                        raise ValueError('Use bare freq in fluor=(...)')
-                    values['freq'] = True
+                        raise ValueError(f'Use bare {field} in fluor=(...)')
+                    values[field] = True
                 elif equal and value and field in ('fc', 'state'):
                     values[field] = value
                 else:
@@ -143,7 +143,7 @@ def parse_excited_optimization(token, backend='gaussian'):
         raise ValueError(f'{key} state must be positive' + (' or -1 (brightest state)' if allow_auto else ''))
     fc = _force_constants(values.get('fc', 'default'), backend, key)
     spec = {'state': state, 'fc': fc}
-    for flag in ('nac', 'freq'):
+    for flag in ('nac', 'freq', 'stable'):
         if flag in values:
             spec[flag] = True
     return spec

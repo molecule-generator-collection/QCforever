@@ -15,7 +15,9 @@ from qcforever.util import calculation_cache, ktlc_reuse
 from qcforever.util import fchk_orbitals
 from qcforever.util.calculation_options import cden_fukui, excited_options, ground_optimization, requires_hessian
 from qcforever.util.fukui import condensed_fukui
-from qcforever.util.imaginary_modes import NO_STABLE_MINIMUM, StationaryPoint, follow_imaginary_modes
+from qcforever.util.imaginary_modes import (
+    NO_STABLE_FLUOR_MINIMUM, NO_STABLE_MINIMUM, StationaryPoint, follow_imaginary_modes,
+)
 from qcforever.util.quadrupole import quadrupole_from_buckingham, quadrupole_properties
 from qcforever.util import (
     read_mol_file,
@@ -83,7 +85,7 @@ class GamessDFTRun:
 
         return memory_MB/8
 
-    def Extract_values(self, jobname, option_dict, frequency_job=None):
+    def Extract_values(self, jobname, option_dict, frequency_job=None, *, fluor_job=None):
 
         opt = option_dict['opt'] if 'opt' in option_dict else False
         is_energy_specified = option_dict['energy'] if 'energy' in option_dict else False
@@ -159,7 +161,7 @@ class GamessDFTRun:
             output['uv'] = [wavel, os]
 
         if is_fluor_specified:
-            fluorjobname = jobname + '_TDopt'
+            fluorjobname = fluor_job or jobname + '_TDopt'
             infilename_fluor = f"{fluorjobname}.log"
             parse_fluorlog = gamess_run.parse_log.parse_log(infilename_fluor)
             wavel, os = parse_fluorlog.getTDDFT()
@@ -278,7 +280,7 @@ class GamessDFTRun:
         TotalCharge, SpinMulti, 
         GamInputName, Mol_atom=[], X=[], Y=[], Z=[], 
         TDDFT=False, target=[1, 1], datfile=None, solvent='0', moments=None, fc='',
-        numerical_hessian=False, mode_scan=False, td_nstates=10):
+        numerical_hessian=False, mode_scan=False, td_nstates=10, restricted_guess=False):
         if fc and run_type != 'OPTIMIZE':
             raise ValueError('FC requires an optimization')
         if TDDFT and fc and (SpinMulti != 1 or target[1] != 1):
@@ -326,7 +328,7 @@ class GamessDFTRun:
                 orb_bb = gamess_run.read_dat.get_dataBlock(datlines, "VEC")
             except IndexError as exc:
                 raise ValueError(f'Missing GAMESS $VEC orbitals in {datfile}') from exc
-            Norb = gamess_run.read_dat.count_orbital(orb_bb, spins=1 if td_hessian else 2)
+            Norb = gamess_run.read_dat.count_orbital(orb_bb, spins=1 if td_hessian or restricted_guess else 2)
             if imported:
                 Norb = imported.nmo
             if not orb_bb or Norb < 1:
@@ -335,7 +337,7 @@ class GamessDFTRun:
         if run_type == 'RAMAN':
             hess_bb = gamess_run.read_dat.get_dataBlock(datlines, "HESS")
 
-        if td_hessian or (TDDFT and run_type == 'OPTIMIZE' and target[1] == 1):
+        if td_hessian or (TDDFT and run_type in ('OPTIMIZE', 'GRADIENT') and target[1] == 1):
             scftype = "RHF"
         elif TDDFT and solvent != '0':
             scftype = "RHF"
@@ -701,13 +703,49 @@ class GamessDFTRun:
         return dict(root=root, freq=frequencies, freqmode=modes, IR=ir, Raman=raman,
                     logfile=str(Path(name + '.log').resolve()))
 
+    def _stable_fluor(self, name, atoms, charge, mult, root):
+        td = {'TDDFT': True, 'target': [root, mult], 'solvent': self.solvent,
+              'td_nstates': root, 'restricted_guess': True}
+
+        def stationary(job):
+            vibration = self._fluor_frequency(job, len(atoms), charge, mult, root)
+            parser = gamess_run.parse_log.parse_log(vibration['logfile'])
+            elements, xyz = parser.hessian_coordinates(len(atoms))
+            if elements != [atom.capitalize() for atom in atoms]:
+                raise ValueError('Hessian calculation changed atom order/composition')
+            optimized = gamess_run.parse_log.parse_log(job + '.log')
+            return StationaryPoint(job, list(atoms), xyz, optimized.excited_energy(root),
+                                   vibration['freq'], vibration['freqmode'], vibration)
+
+        def execute(job, run_type, elements, xyz, guess):
+            self.make_input(run_type, charge, mult, job + '.inp', elements, *xyz.T,
+                            datfile=guess + '.dat', mode_scan=True, **td)
+            gamess_run.Exe_Gamess.exe_Gamess(job, self.gamessversion, self.nproc)
+            parsed = gamess_run.parse_log.parse_log(job + '.log')
+            if not calculation_cache.successful('gamess', f'RUNTYP={run_type} TDDFT=EXCITE', ''.join(parsed.lines)):
+                raise ValueError(f'GAMESS fluorescence {run_type.lower()} failed: {job}.log')
+            return parsed
+
+        def single_point(label, center, xyz, reference_label):
+            seed = f'{name}_stable_{reference_label}' if reference_label else center.name
+            return execute(f'{name}_stable_{label}', 'GRADIENT', center.atoms, xyz, seed).excited_energy(root)
+
+        def evaluate(label, elements, xyz, guess_label):
+            job = f'{name}_stable_{label}'
+            execute(job, 'OPTIMIZE', elements, xyz, f'{name}_stable_{guess_label}')
+            return stationary(job)
+
+        return follow_imaginary_modes(stationary(name), single_point, evaluate)
+
     def _run_gamess(self):
         infilename = self.in_file
         option_line = self.value    
         from qcforever.conformer_search.settings import calculation_tokens
         options = calculation_tokens(option_line)
         options, excited_specs = excited_options(options, 'gamess')
-        fluor_frequency = excited_specs.get('fluor', {}).get('freq', False)
+        fluor_spec = excited_specs.get('fluor', {})
+        fluor_stable = fluor_spec.get('stable', False)
+        fluor_frequency = fluor_stable or fluor_spec.get('freq', False)
         if 'tadf' in excited_specs:
             raise ValueError('The GAMESS backend does not support tadf')
         option_dict = {}
@@ -944,6 +982,7 @@ class GamessDFTRun:
             job_state = gamess_run.Exe_Gamess.exe_Gamess(exjobname, self.gamessversion, self.nproc)
 
         fluor_vibration = None
+        fluor_output = {}
         if 'fluor' in  option_dict:
             run_type = 'OPTIMIZE'
 
@@ -956,7 +995,17 @@ class GamessDFTRun:
                             target=[targetstate, SpinMulti], datfile=GSdatfile, solvent=self.solvent,
                             fc=excited_specs['fluor']['fc'], td_nstates=targetstate if fluor_frequency else 10)
             job_state = gamess_run.Exe_Gamess.exe_Gamess(exoptjobname, self.gamessversion, self.nproc)
-            if fluor_frequency:
+            if fluor_stable:
+                try:
+                    excited_point = self._stable_fluor(exoptjobname, Mol_atom, TotalCharge, SpinMulti, targetstate)
+                except (OSError, ValueError, IndexError) as exc:
+                    return {'log': 'error', 'error': str(exc), 'fluor_stable': False}
+                fluor_vibration = excited_point.properties
+                if excited_point.minimum_frequency < 0:
+                    return {'log': 'error', 'error': fluor_vibration.get('stable_error', NO_STABLE_FLUOR_MINIMUM),
+                            'fluor_stable': False, 'fluor_freq': fluor_vibration}
+                fluor_output['fluor_job'] = excited_point.name
+            elif fluor_frequency:
                 try:
                     fluor_vibration = self._fluor_frequency(exoptjobname, len(Mol_atom), TotalCharge,
                                                             SpinMulti, targetstate)
@@ -1033,14 +1082,16 @@ class GamessDFTRun:
 
         try:
             if frequency_job is None:
-                output_dic = self.Extract_values(jobname, option_dict)
+                output_dic = self.Extract_values(jobname, option_dict, **fluor_output)
             else:
-                output_dic = self.Extract_values(jobname, dict(option_dict, freq=True), frequency_job)
+                output_dic = self.Extract_values(jobname, dict(option_dict, freq=True), frequency_job, **fluor_output)
         except Exception as exc:
             output_dic = {'log': 'error', 'error': str(exc)}
 
         if fluor_vibration is not None:
             output_dic['fluor_freq'] = fluor_vibration
+        if fluor_output:
+            output_dic['fluor_stable'] = True
 
         if point is not None:
             output_dic.update(freqmode=point.modes, stable_0=point.minimum_frequency >= 0)

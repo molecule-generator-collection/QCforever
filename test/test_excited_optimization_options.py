@@ -8,6 +8,7 @@ import pytest
 from qcforever.conformer_search.settings import calculation_tokens, parse_conformer_options
 from qcforever.util.calculation_options import parse_excited_optimization, parse_uv, excited_options
 from qcforever.util import calculation_cache, check_resource
+from qcforever.util.imaginary_modes import StationaryPoint
 from qcforever.gaussian_run import GaussianRunPack, Exe_Gaussian, chk2fchk
 from qcforever.gaussian_run.parse_log import parse_log
 from qcforever.gamess_run import GamessRunPack
@@ -73,6 +74,13 @@ def test_fluor_group_parses_frequency_flag(backend):
 def test_bare_frequency_flag_is_specific_to_fluor(option):
     with pytest.raises(ValueError, match='freq'):
         parse_excited_optimization(option)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'orca', 'gamess'])
+def test_fluor_group_accepts_stable(backend):
+    assert parse_excited_optimization('fluor=(state=2,stable)', backend) == {
+        'state': 2, 'fc': '', 'stable': True,
+    }
 
 
 @pytest.mark.parametrize('option, expected', [
@@ -222,6 +230,28 @@ def test_gaussian_fluor_frequency_preserves_excited_state(gaussian_workflow, fc)
         assert 'water_State2_1_0_freq' not in inputs
     assert 'freq' not in result and result['fluor_freq']['freq'] == [1250.0]
     assert result['fluor_freq']['root'] == 2
+
+
+@pytest.mark.parametrize('frequency', [150., -150.])
+def test_gaussian_fluor_stable_controls_the_nac_source(gaussian_workflow, monkeypatch, frequency):
+    def search(self, name, charge, mult, target, states):
+        accepted = f'{name}_stable_1_minus'
+        assert target == 2
+        Path(accepted + '.log').write_text(' Optimization completed.\n')
+        Path(accepted + '.chk').touch()
+        return StationaryPoint(accepted, [], [], -74., [frequency], [], {
+            'freq': [frequency], 'root': 2, 'logfile': accepted + '_freq.log',
+        })
+
+    monkeypatch.setattr(GaussianRunPack.GaussianDFTRun, '_stable_fluor', search)
+    success = frequency > 0
+    calls, result = gaussian_workflow('fluor=(state=2,stable,nac)', with_result=True, ok=success)
+    assert result['fluor_stable'] is success and result['fluor_freq']['freq'] == [frequency]
+    nac = [route for _, route in calls if ',NAC)' in route]
+    if success:
+        assert len(nac) == 1 and '%Oldchk=water_State2_1_0_stable_1_minus.chk' in nac[0]
+    else:
+        assert not nac
 
 
 def test_force_constants_and_roots_are_independent_for_ground_singlet_and_triplet(gaussian_workflow):

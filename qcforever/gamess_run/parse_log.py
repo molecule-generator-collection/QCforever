@@ -118,6 +118,13 @@ class parse_log:
 
         return Computed_SS, Ideal_SS
 
+    def excited_energy(self, root):
+        pattern = re.compile(rf'SELECTING EXCITED STATE\s+{root}\s+E=\s*({_MOMENT_NUMBER})')
+        for line in reversed(self.lines):
+            if match := pattern.search(line):
+                return _moment_float(match[1])
+        raise ValueError(f'Missing GAMESS excited-state energy for root {root}')
+
     def getTDDFT(self):
 
         Wavel = []

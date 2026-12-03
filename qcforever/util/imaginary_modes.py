@@ -1,4 +1,4 @@
-"""Follow a ground-state imaginary mode using Cartesian coordinates in Å."""
+"""Follow an imaginary mode using Cartesian coordinates in Å."""
 
 from dataclasses import dataclass
 
@@ -13,6 +13,7 @@ _MAX_DISPLACEMENT = 0.05
 _REPEATED_GEOMETRY_TOLERANCE = 0.001
 _MIN_ENERGY_DROP = 1e-8  # Hartree
 NO_STABLE_MINIMUM = 'Imaginary-mode search did not find a ground-state minimum'
+NO_STABLE_FLUOR_MINIMUM = 'Imaginary-mode search did not find a fluorescence-state minimum'
 
 
 @dataclass

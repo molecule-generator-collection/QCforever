@@ -19,7 +19,9 @@ from qcforever.util.calculation_options import (
     cden_fukui, excited_options, gaussian_optimization, parse_excited_dipole, parse_uv, requires_hessian,
 )
 from qcforever.util.fukui import condensed_fukui
-from qcforever.util.imaginary_modes import NO_STABLE_MINIMUM, StationaryPoint, follow_imaginary_modes
+from qcforever.util.imaginary_modes import (
+    NO_STABLE_FLUOR_MINIMUM, NO_STABLE_MINIMUM, StationaryPoint, follow_imaginary_modes,
+)
 from qcforever.util import (
     read_mol_file,
     check_resource,
@@ -471,7 +473,7 @@ class GaussianDFTRun:
             line_method = f'#{self.functional}{method_basis} test {line_iop_functional}\n'
 
         if TDDFT:
-            NState = target+4 if run_type in ('opt', 'freq') or dipole_density else 20
+            NState = target+4 if run_type in ('opt', 'freq', 'force') or dipole_density else 20
             if nac:
                 NState = max(NState, target)
             td_options = f'NStates={NState},root={target}'
@@ -481,7 +483,7 @@ class GaussianDFTRun:
                 td_options += ',NAC'
             if td_read or (run_type == 'freq' and oldchk):
                 td_options += ',Read'
-            if dipole_density == 'Current' and solvent not in (None, '0'):
+            if (dipole_density == 'Current' or run_type == 'force') and solvent not in (None, '0'):
                 td_options += ',EqSolv'
             line_method += f'TD({td_options})\n'
 #            line_method += f'TD(Nstate={NState}, root={target})\n'if TDstate == None else f'TD(Nstate={NState}, {TDstate}, root={target})\n'
@@ -562,6 +564,9 @@ class GaussianDFTRun:
             
             if run_type == 'freq':
                 input_s += 'Freq NoSymm\n' if TDDFT else 'Freq=(Raman)\n'
+
+            if run_type == 'force':
+                input_s += 'Force\n'
             
             if run_type == 'nmr':
                 input_s += 'NMR\n'
@@ -906,6 +911,54 @@ class GaussianDFTRun:
         if not result['freq'] or len(result['freq']) != len(result['freqmode'][0]):
             raise ValueError(f'Incomplete Gaussian fluorescence frequency results: {name}.log')
         return dict(result, root=int(root), logfile=str(Path(name + '.log').resolve()))
+
+    def _stable_fluor(self, name, charge, mult, target, state_indices):
+        scf, reference_mult, td_state, root = self._excited_state_parameters(target, mult, state_indices)
+        probes = set()
+
+        def execute(job, run_type, elements, xyz, seed):
+            self.make_input(job, charge, reference_mult, scf=scf, Newinput=True, run_type=run_type,
+                            Mol_atom=elements, X=xyz[:, 0], Y=xyz[:, 1], Z=xyz[:, 2],
+                            TDDFT=True, TDstate=td_state, target=root, td_read=True, mode_scan=True,
+                            geom_spec=run_type == 'opt' and bool(self.geom_spec),
+                            readchk='guess', oldchk=seed + '.chk', newchk=job + '.chk',
+                            solvent=self.solvent, precise_geometry=True)
+            status = gaussian_run.Exe_Gaussian.exe_Gaussian(job, self.timexe, self.error)
+            if status == 'timeout':
+                raise job_timeout.QCforeverTimeoutError(f'Gaussian timed out: {job}.log')
+            if status != 'normal':
+                raise ValueError(f'Gaussian ended with {status!r}: {job}.log')
+            return gaussian_run.parse_log.parse_log(job + '.log')
+
+        def stationary(job):
+            optimized = gaussian_run.parse_log.parse_log(job + '.log')
+            if not any('Optimization completed.' in line for line in optimized.lines):
+                raise ValueError(f'Fluorescence optimization did not converge: {job}.log')
+            vibration = self._run_fluor_frequency(job, job + '.chk', charge, mult, target, state_indices)
+            parsed = gaussian_run.parse_log.parse_log(vibration['logfile'])
+            context = frequency_seed.frequency_context(parsed, [line.rstrip('\n') for line in parsed.lines])
+            return StationaryPoint(job, context['atoms'], np.asarray(context['coordinates_angstrom']),
+                                   optimized.excited_energy(), vibration['freq'], vibration['freqmode'], vibration)
+
+        def single_point(label, center, xyz, reference_label):
+            seed = f'{name}_stable_{reference_label}' if reference_label else center.name
+            job = f'{name}_stable_{label}'
+            probes.add(Path(job + '.chk'))
+            return execute(job, 'force', center.atoms, xyz, seed).excited_energy()
+
+        def evaluate(label, elements, xyz, guess_label):
+            job = f'{name}_stable_{label}'
+            execute(job, 'opt', elements, xyz, f'{name}_stable_{guess_label}')
+            return stationary(job)
+
+        point = stationary(name)
+        try:
+            if not any(spec[1] == 'F' for spec in self.geom_spec.values()):
+                point = follow_imaginary_modes(point, single_point, evaluate)
+        finally:
+            for checkpoint in probes:
+                checkpoint.unlink(missing_ok=True)
+        return point
 
     def _run_excited_dipole(self, job, state, geometry, source, charge, coordinates, checkpoint, output, first_index):
         """Compute both permanent dipoles at one geometry in separate cacheable jobs."""
@@ -1303,6 +1356,8 @@ class GaussianDFTRun:
         option_line = self.value    
         from qcforever.conformer_search.settings import calculation_tokens
         options, excited_specs = excited_options(calculation_tokens(option_line), 'gaussian')
+        fluor_spec = excited_specs.get('fluor', {})
+        fluor_stable = fluor_spec.get('stable', False)
         uv_specs = [parse_uv(option) for option in options if option.partition('=')[0].lower() == 'uv']
         uv_nac = any(nac for _, nac in uv_specs)
         uv_reference = next((path for path, _ in reversed(uv_specs) if path), self.ref_uv_path)
@@ -1387,8 +1442,7 @@ class GaussianDFTRun:
         # Setting options
         optoption = ''
         if dipole_spec and dipole_spec[1] == 'fluor':
-            fluor_spec = excited_specs.get('fluor')
-            if fluor_spec is None or fluor_spec['state'] not in (-1, dipole_spec[0]):
+            if fluor_spec.get('state') not in (-1, dipole_spec[0]):
                 raise ValueError('dipole=(..., geom=fluor) requires fluor for the same state')
 
         for i in range(len(options)):
@@ -1549,7 +1603,7 @@ class GaussianDFTRun:
             total_charge=TotalCharge,
             nproc=self.nproc,
             options=option_dict.keys(),
-            calculate_hessian=('stable' in option_dict or excited_specs.get('fluor', {}).get('freq', False)
+            calculate_hessian=('stable' in option_dict or fluor_stable or fluor_spec.get('freq', False)
                                or requires_hessian(optoption, *(spec['fc'] for spec in excited_specs.values()))),
         )
 
@@ -1728,7 +1782,7 @@ class GaussianDFTRun:
             Jobchk = JobNameState  + '.chk' 
             is_nac_source = run_nac and ('fluor' in job_thisstate or (i == 0 and nac_at_ground_geometry))
             uv_nac_source = uv_nac and i == 0
-            fluor_frequency = 'fluor' in job_thisstate and excited_specs.get('fluor', {}).get('freq', False)
+            fluor_frequency = 'fluor' in job_thisstate and (fluor_stable or fluor_spec.get('freq', False))
 
             if ReadFrom == 'chk' and i == 0:
                 inchkfile = JobName + '.chk'
@@ -1853,6 +1907,19 @@ class GaussianDFTRun:
                 # Preserve incomplete checkpoints for diagnosis. Neither
                 # formchk nor property extraction can repair a failed job.
                 break
+            if fluor_frequency and fluor_stable:
+                try:
+                    point = self._stable_fluor(JobNameState, TotalCharge, SpinMulti, targetstate, TDstate_info)
+                    output_dic[i]['fluor_freq'] = point.properties
+                    if point.minimum_frequency < 0:
+                        raise ValueError(point.properties.get('stable_error', NO_STABLE_FLUOR_MINIMUM))
+                except (OSError, ValueError, IndexError) as exc:
+                    output_dic[i]['fluor_stable'] = False
+                    output_dic[i].update({f'log_{i}': 'error', f'error_{i}': str(exc)})
+                    break
+                output_dic[i]['fluor_stable'] = True
+                JobNameState, Jobchk = point.name, point.name + '.chk'
+
             # When the scf is performed, the obtained wavefunction is saved to chk file.
             # But for 'symm' and 'volume' that information is emply except for when the input is chk or fchk files.
             if scf_need or ReadFrom=='chk':
@@ -1923,8 +1990,9 @@ class GaussianDFTRun:
 
             if fluor_frequency:
                 try:
-                    output_dic[i]['fluor_freq'] = self._run_fluor_frequency(
-                        JobNameState, Jobchk, TotalCharge, SpinMulti, targetstate, TDstate_info)
+                    if 'fluor_freq' not in output_dic[i]:
+                        output_dic[i]['fluor_freq'] = self._run_fluor_frequency(
+                            JobNameState, Jobchk, TotalCharge, SpinMulti, targetstate, TDstate_info)
                 except job_timeout.QCforeverTimeoutError:
                     raise
                 except (OSError, ValueError, IndexError) as exc:

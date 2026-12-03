@@ -25,7 +25,9 @@ from qcforever.util.calculation_options import (
     cden_fukui, ground_optimization, parse_excited_optimization, requires_hessian,
 )
 from qcforever.util.fukui import condensed_fukui
-from qcforever.util.imaginary_modes import NO_STABLE_MINIMUM, StationaryPoint, follow_imaginary_modes
+from qcforever.util.imaginary_modes import (
+    NO_STABLE_FLUOR_MINIMUM, NO_STABLE_MINIMUM, StationaryPoint, follow_imaginary_modes,
+)
 
 
 _KTLC_FUNCTIONALS = {'KTLC-BLYP-BO': 'LC-BLYP', 'KTLC-PBE-BO': 'LC-PBE'}
@@ -128,8 +130,10 @@ class OrcaDFTRun:
                 spec = parse_excited_optimization(token, 'orca')
                 options[key] = spec['state']
                 options['fluor_fc'] = spec['fc']
-                if spec.get('freq'):
+                if spec.get('freq') or spec.get('stable'):
                     options['fluor_freq'] = True
+                if spec.get('stable'):
+                    options['fluor_stable'] = True
                 fluor_nac = spec.get('nac', False)
             elif key == 'cden':
                 options[key] = True
@@ -245,6 +249,8 @@ class OrcaDFTRun:
                 keywords.append('NumGrad')
         if freq:
             keywords.append('NumFreq')
+        if td and mode_scan:
+            keywords.append('EnGrad')
         if nmr:
             keywords.append('NMR')
         if moread:
@@ -343,6 +349,48 @@ class OrcaDFTRun:
             if require_gbw and not Path(f'{name}.gbw').is_file():
                 raise ValueError(f'ORCA did not write orbitals: {name}.gbw')
             return parsed
+
+    @staticmethod
+    def _followed_root(parsed, root):
+        followed = re.findall(r'The IROOT now is\s*:\s*(?:\.{3}\s*)?(\d+)', parsed.text, re.I)
+        return int(followed[-1]) if followed else root
+
+    def _fluor_vibration(self, name, atoms, xyz, charge, mult, root):
+        parsed = self._calculate(name + '_freq', atoms, xyz, charge, mult,
+                                 td=True, root=root, freq=True, moread=name + '.gbw', require_moread=True)
+        return dict(parsed.frequencies(excited=True), root=root, logfile=str(Path(parsed.filename).resolve()))
+
+    def _stable_fluor(self, name, atoms, charge, mult, root, optimized):
+        def stationary(job, parsed, initial_root):
+            elements, xyz = parsed.coordinates()
+            if elements != atoms:
+                raise ValueError('Fluorescence optimization changed atom order/composition')
+            final_root = self._followed_root(parsed, initial_root)
+            vibration = self._fluor_vibration(job, elements, xyz, charge, mult, final_root)
+            return StationaryPoint(job, elements, xyz, parsed.energy()[0], vibration['freq'],
+                                   vibration['freqmode'], vibration)
+
+        probe_roots = {}
+
+        def single_point(label, center, xyz, reference_label):
+            job = f'{name}_stable_{label}'
+            guess = f'{name}_stable_{reference_label}' if reference_label else center.name
+            target = probe_roots[reference_label] if reference_label else center.properties['root']
+            parsed = self._calculate(job, center.atoms, xyz, charge, mult, td=True, root=target,
+                                     mode_scan=True, moread=guess + '.gbw',
+                                     require_moread=True, require_gbw=True)
+            probe_roots[label] = self._followed_root(parsed, target)
+            return parsed.energy()[0]
+
+        def evaluate(label, elements, xyz, guess_label):
+            job = f'{name}_stable_{label}'
+            target = probe_roots[guess_label]
+            parsed = self._calculate(job, elements, xyz, charge, mult, td=True, root=target,
+                                     optimize='normal', moread=f'{name}_stable_{guess_label}.gbw',
+                                     require_moread=True, require_gbw=True)
+            return stationary(job, parsed, target)
+
+        return follow_imaginary_modes(stationary(name, optimized, root), single_point, evaluate)
 
     def _ion_mult(self, key, mult):
         # Like the existing workflows: remove an unpaired electron for open
@@ -660,9 +708,16 @@ class OrcaDFTRun:
                                           fc=options.get('fluor_fc', ''), moread=ground_gbw,
                                           require_gbw='nac' in options or 'fluor_freq' in options)
                 ex_atoms, ex_xyz = excited.coordinates()
+                root = self._followed_root(excited, root)
+                if 'fluor_stable' in options:
+                    point = self._stable_fluor(excited_name, ex_atoms, charge, mult, root, excited)
+                    output['fluor_stable'] = point.minimum_frequency >= 0
+                    output['fluor_freq'] = point.properties
+                    if not output['fluor_stable']:
+                        raise ValueError(point.properties.get('stable_error', NO_STABLE_FLUOR_MINIMUM))
+                    excited_name, ex_atoms, ex_xyz = point.name, point.atoms, point.coordinates
+                    root = point.properties['root']
                 self._write_xyz(excited_name, ex_atoms, ex_xyz, charge, mult)
-                followed = re.findall(r'The IROOT now is\s*:\s*(?:\.{3}\s*)?(\d+)', excited.text, re.I)
-                root = int(followed[-1]) if followed else root
                 emission = self._calculate(jobname + '_Emission', ex_atoms, ex_xyz, charge, mult,
                                            td=True, moread=f'{excited_name}.gbw')
                 transitions = emission.transitions()
@@ -672,12 +727,8 @@ class OrcaDFTRun:
                 output['fluor'] = [[v for _, v, _ in transitions], [v for _, _, v in transitions]]
                 output['fluor_state'] = {'root': root, 'wavelength_nm': selected[1],
                                           'oscillator_strength': selected[2]}
-                if 'fluor_freq' in options:
-                    vibration = self._calculate(excited_name + '_freq', ex_atoms, ex_xyz, charge, mult,
-                                                td=True, root=root, freq=True,
-                                                moread=excited_name + '.gbw', require_moread=True)
-                    output['fluor_freq'] = dict(vibration.frequencies(excited=True), root=root,
-                                                logfile=str(Path(vibration.filename).resolve()))
+                if 'fluor_freq' in options and 'fluor_freq' not in output:
+                    output['fluor_freq'] = self._fluor_vibration(excited_name, ex_atoms, ex_xyz, charge, mult, root)
             if 'nac' in options:
                 if 'fluor' in options:
                     source, nac_atoms, nac_xyz, nac_root = excited_name, ex_atoms, ex_xyz, root

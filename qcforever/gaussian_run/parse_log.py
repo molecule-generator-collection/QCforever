@@ -322,6 +322,12 @@ class parse_log:
 
         return Energy_Spin
 
+    def excited_energy(self):
+        for line in reversed(self.lines):
+            if 'Total Energy, E(TD-HF/TD-DFT)' in line:
+                return _moment_float(line.split('=')[-1].strip())
+        raise ValueError('Missing Gaussian excited-state energy')
+
     def Extract_symm(self, lines):
         pGroup = "C1"
         for line in lines:
